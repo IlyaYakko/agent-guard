@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # install.sh — установка agent-guard (root-owned ядро + политика + адаптеры harness).
 #
-#   sudo ./install.sh [--harness auto|opencode|claude|codex|all]
+#   sudo ./install.sh [--harness auto|opencode|claude|codex|all|none]
 #                     [--project DIR] [--policy FILE] [--confirm-cmd 'CMD']
 #                     [--home DIR] [--etc DIR] [--bin DIR] [--target-home DIR] [--no-root]
 #
@@ -206,6 +206,7 @@ case "$HARNESS" in
     if [ -d "$TARGET_HOME/.claude" ]; then install_claude && did=1; fi
     if [ -d "$TARGET_HOME/.codex" ]; then install_codex && did=1; fi
     ;;
+  none)     echo "   адаптеры не устанавливаются (--harness none)"; ;;
   *) echo "неизвестный harness: $HARNESS" >&2; exit 2 ;;
 esac
 [ "$did" = 1 ] || echo "   адаптеры не установлены: укажи --harness opencode|claude|codex|all (для opencode — --project DIR с .opencode)"

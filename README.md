@@ -35,7 +35,8 @@ curl -fsSL https://raw.githubusercontent.com/IlyaYakko/agent-guard/main/install.
 2. ставит политику `/etc/agent-guard/policy.json` и манифест целостности
    `/etc/agent-guard/manifest.sha256` (root:root);
 3. создаёт `/usr/local/bin/agent-guard`;
-4. подключает адаптеры выбранных harness (`--harness opencode|claude|codex|all|auto`);
+4. подключает адаптеры выбранных harness (`--harness opencode|claude|codex|all|auto`;
+   `none` — только root-owned ядро/CLI/политика без адаптеров);
 5. настраивает независимый канал подтверждения смены политики (`--confirm-cmd`).
 
 Проверка: `agent-guard verify`, `agent-guard status`, `agent-guard selftest`.
