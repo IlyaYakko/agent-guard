@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # install.sh — установка agent-guard (root-owned ядро + политика + адаптеры harness).
 #
+# Требования: Linux, bash, realpath, sha256sum, bun >= 1.1; python3 — для claude/codex;
+# root/sudo для системной установки (пароль вводит человек).
+#
 #   sudo ./install.sh [--harness auto|opencode|claude|codex|all|none]
 #                     [--project DIR] [--policy FILE] [--confirm-cmd 'CMD']
 #                     [--home DIR] [--etc DIR] [--bin DIR] [--target-home DIR] [--no-root]
+#   ./install.sh --dry-run ...   показать план БЕЗ изменений (перед согласием человека)
 #
 # Ядро и политика ставятся root:root (только чтение агентом), манифест sha256 —
 # для проверки целостности перед каждым решением guard.
@@ -20,6 +24,7 @@ PROJECT="$PWD"
 CONFIRM_CMD=""
 TARGET_HOME=""
 NO_ROOT=0
+DRY_RUN=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -32,7 +37,8 @@ while [ $# -gt 0 ]; do
     --bin) BIN_DIR="${2:?}"; shift 2 ;;
     --target-home) TARGET_HOME="${2:?}"; shift 2 ;;
     --no-root) NO_ROOT=1; shift ;;
-    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
     *) echo "неизвестный аргумент: $1" >&2; exit 2 ;;
   esac
 done
@@ -54,11 +60,15 @@ validate_sys_path "$PREFIX"
 validate_sys_path "$ETC_DIR"
 validate_sys_path "$BIN_DIR"
 
-[ "$NO_ROOT" = 1 ] || { [ "$(id -u)" = 0 ] || { echo "нужен root: sudo $0 ..." >&2; exit 1; }; }
+if [ "$NO_ROOT" = 0 ] && [ "$DRY_RUN" = 0 ]; then
+  [ "$(id -u)" = 0 ] || { echo "нужен root: sudo $0 ... (или --dry-run для плана)" >&2; exit 1; }
+fi
 [ -n "$POLICY_FILE" ] || POLICY_FILE="$SRC_DIR/policy.example.json"
 [ -f "$POLICY_FILE" ] || { echo "нет политики: $POLICY_FILE" >&2; exit 1; }
 POLICY_FILE="$(realpath -- "$POLICY_FILE")"
-command -v bun >/dev/null || { echo "нужен bun в PATH" >&2; exit 1; }
+for c in bun realpath sha256sum; do
+  command -v "$c" >/dev/null || { echo "нужен $c в PATH" >&2; exit 1; }
+done
 bun "$SRC_DIR/src/cli.ts" validate "$POLICY_FILE" >/dev/null || { echo "политика не прошла validate: $POLICY_FILE" >&2; exit 1; }
 
 if [ -z "$TARGET_HOME" ]; then
@@ -70,6 +80,182 @@ if [ -z "$TARGET_HOME" ]; then
 fi
 TARGET_USER="${SUDO_USER:-$(id -un)}"
 if [ "$(id -u)" != 0 ]; then TARGET_USER="$(id -un)"; fi
+BIN_LINK="$BIN_DIR/agent-guard"
+
+fix_owner() {
+  [ "$(id -u)" = 0 ] || return 0
+  [ -e "$1" ] || return 0
+  chown "$TARGET_USER:" "$1" 2>/dev/null || true
+}
+
+# Безопасное слияние JSON-настроек harness:
+#   - сохраняет все чужие ключи/хуки/правила; убирает только прежние хуки agent-guard;
+#   - не трогает файл при ошибке разбора/неожиданной структуре (fail closed);
+#   - пишет атомарно (tmp + rename), сохраняет symlink (правит цель), ставит 600;
+#   - backup (.bak-<ts>) только когда файл реально меняется; повтор идемпотентен.
+merge_hooks() {
+  local kind="$1" path="$2" binlink="$3" dry="$4"
+  command -v python3 >/dev/null || { echo "нужен python3 для настройки $kind" >&2; return 1; }
+  python3 - "$kind" "$path" "$binlink" "$dry" <<'PY'
+import copy, json, os, shutil, sys, tempfile, time
+
+kind, path, binlink, dry = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "1"
+matcher = "Bash|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob|PowerShell" if kind == "claude" else ".*"
+command = f"{binlink} hook {kind}"
+desired = {"matcher": matcher, "hooks": [{"type": "command", "command": command, "timeout": 10}]}
+target = os.path.realpath(path) if os.path.islink(path) else path
+exists = os.path.exists(target)
+
+if exists:
+    try:
+        with open(target, encoding="utf-8-sig") as f:
+            raw = f.read()
+        data = {} if raw.strip() == "" else json.loads(raw)
+    except Exception as e:
+        print(f"ОШИБКА: {path} не разобран как JSON ({e}); файл не изменён", file=sys.stderr)
+        sys.exit(2)
+    if not isinstance(data, dict):
+        print(f"ОШИБКА: {path}: ожидается JSON-объект; файл не изменён", file=sys.stderr)
+        sys.exit(2)
+else:
+    data = {}
+orig = copy.deepcopy(data)
+
+hooks = data.get("hooks")
+if hooks is None:
+    hooks = {}
+    data["hooks"] = hooks
+if not isinstance(hooks, dict):
+    print(f"ОШИБКА: {path}: поле hooks должно быть объектом; файл не изменён", file=sys.stderr)
+    sys.exit(2)
+pre = hooks.get("PreToolUse")
+if pre is None:
+    pre = []
+    hooks["PreToolUse"] = pre
+if not isinstance(pre, list):
+    print(f"ОШИБКА: {path}: hooks.PreToolUse должно быть массивом; файл не изменён", file=sys.stderr)
+    sys.exit(2)
+
+def ours(h):
+    if not isinstance(h, dict):
+        return False
+    c = str(h.get("command", ""))
+    # Только наши хуки: чужой скрипт с именем «* hook claude» удалять нельзя.
+    return "agent-guard" in c and f"hook {kind}" in c
+
+kept, have_desired, foreign = [], False, 0
+for g in pre:
+    if g == desired:
+        have_desired = True
+        kept.append(g)
+        continue
+    if isinstance(g, dict) and isinstance(g.get("hooks"), list):
+        others = [h for h in g["hooks"] if not ours(h)]
+        foreign += len(others)
+        if others:
+            if len(others) != len(g["hooks"]):
+                ng = dict(g)
+                ng["hooks"] = others
+                kept.append(ng)
+            else:
+                kept.append(g)
+    else:
+        kept.append(g)
+if not have_desired:
+    kept.append(desired)
+hooks["PreToolUse"] = kept
+
+if exists and data == orig:
+    if dry:
+        print(f"   {kind}: хук уже настроен, изменений нет (чужих хуков: {foreign})")
+    else:
+        print(f"   {kind}: уже настроено, изменений нет (чужих хуков сохранено: {foreign})")
+    sys.exit(0)
+
+if dry:
+    verb = "обновлён" if exists else "создан"
+    print(f"   {kind}: [dry-run] будет {verb} хук PreToolUse в {path}; "
+          f"чужих хуков сохранено: {foreign}; остальные ключи не меняются")
+    sys.exit(0)
+
+if exists:
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    bak = f"{path}.bak-{ts}"
+    i = 1
+    while os.path.exists(bak):
+        bak = f"{path}.bak-{ts}-{i}"
+        i += 1
+    shutil.copy2(target, bak)
+    print(f"   {kind}: backup {bak}")
+
+text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+d = os.path.dirname(target) or "."
+fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(target)}.", dir=d)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, target)
+except Exception as e:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    print(f"ОШИБКА: не удалось записать {path}: {e}; файл не изменён", file=sys.stderr)
+    sys.exit(2)
+verb = "добавлен" if not exists else "обновлён"
+print(f"   {kind}: хук PreToolUse {verb} в {path} (чужих хуков сохранено: {foreign}, прочие ключи сохранены)")
+PY
+}
+
+# Предпросмотр: ничего не пишем; удобно показать человеку план и получить «да».
+if [ "$DRY_RUN" = 1 ]; then
+  echo "== agent-guard dry-run (изменения НЕ вносятся): $PREFIX (etc $ETC_DIR, bin $BIN_DIR)"
+  echo "   ядро/CLI: $PREFIX/src, $BIN_LINK"
+  if [ -f "$ETC_DIR/policy.json" ] && [ "$POLICY_EXPLICIT" = 0 ]; then
+    echo "   политика: существующая $ETC_DIR/policy.json будет сохранена"
+  else
+    echo "   политика: $POLICY_FILE -> $ETC_DIR/policy.json"
+  fi
+  [ -n "$CONFIRM_CMD" ] && echo "   confirm_cmd: $CONFIRM_CMD"
+  did=0
+  case "$HARNESS" in
+    opencode)
+      if [ -d "$PROJECT/.opencode" ]; then
+        echo "   opencode: будет записан $PROJECT/.opencode/plugins/agent-guard.ts"; did=1
+      else
+        echo "   opencode: нет $PROJECT/.opencode — пропуск"
+      fi
+      ;;
+    claude) merge_hooks claude "$TARGET_HOME/.claude/settings.json" "$BIN_LINK" 1; did=1 ;;
+    codex)  merge_hooks codex "$TARGET_HOME/.codex/hooks.json" "$BIN_LINK" 1; did=1 ;;
+    all)
+      if [ -d "$PROJECT/.opencode" ]; then
+        echo "   opencode: будет записан $PROJECT/.opencode/plugins/agent-guard.ts"; did=1
+      else
+        echo "   opencode: нет $PROJECT/.opencode — пропуск"
+      fi
+      merge_hooks claude "$TARGET_HOME/.claude/settings.json" "$BIN_LINK" 1; did=1
+      merge_hooks codex "$TARGET_HOME/.codex/hooks.json" "$BIN_LINK" 1; did=1
+      ;;
+    auto)
+      if [ -d "$PROJECT/.opencode" ]; then
+        echo "   opencode: будет записан $PROJECT/.opencode/plugins/agent-guard.ts"; did=1
+      fi
+      if [ -d "$TARGET_HOME/.claude" ] || command -v claude >/dev/null 2>&1; then
+        merge_hooks claude "$TARGET_HOME/.claude/settings.json" "$BIN_LINK" 1; did=1
+      fi
+      if [ -d "$TARGET_HOME/.codex" ] || command -v codex >/dev/null 2>&1; then
+        merge_hooks codex "$TARGET_HOME/.codex/hooks.json" "$BIN_LINK" 1; did=1
+      fi
+      ;;
+    none) echo "   адаптеры не устанавливаются (--harness none)"; did=1 ;;
+    *) echo "неизвестный harness: $HARNESS" >&2; exit 2 ;;
+  esac
+  [ "$did" = 1 ] || echo "   адаптеры не обнаружены: укажи --harness opencode|claude|codex"
+  echo "== dry-run завершён: покажи план человеку, получи согласие и запусти без --dry-run"
+  exit 0
+fi
 
 echo "== agent-guard install: $PREFIX (etc $ETC_DIR, bin $BIN_DIR)"
 
@@ -92,8 +278,7 @@ exec bun "$PREFIX/src/cli.ts" "\$@"
 EOF
 chmod 755 "$PREFIX/bin/agent-guard"
 install -d -m 755 "$BIN_DIR"
-ln -sfn "$PREFIX/bin/agent-guard" "$BIN_DIR/agent-guard"
-BIN_LINK="$BIN_DIR/agent-guard"
+ln -sfn "$PREFIX/bin/agent-guard" "$BIN_LINK"
 
 # 2. Политика и канал подтверждения
 install -d -m 755 "$ETC_DIR"
@@ -130,10 +315,10 @@ MANIFEST="$ETC_DIR/manifest.sha256"
 } > "$MANIFEST"
 chmod 644 "$MANIFEST"
 
-# 4. Владелец root:root (кроме --no-root)
-chown_root() {
-  if [ "$(id -u)" = 0 ]; then chown -R root:root "$PREFIX" "$ETC_DIR"; fi
-}
+# 4. Владелец root:root
+if [ "$(id -u)" = 0 ]; then
+  chown -R root:root "$PREFIX" "$ETC_DIR"
+fi
 
 # 5. Адаптеры
 install_opencode() {
@@ -141,7 +326,8 @@ install_opencode() {
   [ -d "$proj/.opencode" ] || { echo "   opencode: нет $proj/.opencode — пропуск"; return 1; }
   install -d -m 755 "$proj/.opencode/plugins"
   local dst="$proj/.opencode/plugins/agent-guard.ts"
-  local tmp; tmp="$(mktemp)"
+  local tmp
+  tmp="$(mktemp)"
   sed "s#__AGENT_GUARD_RUNTIME__#$PREFIX/src/runtime.ts#g" "$PREFIX/adapters/opencode/plugin.template.ts" > "$tmp"
   if [ -f "$dst" ] && ! cmp -s "$tmp" "$dst"; then
     cp -p "$dst" "$dst.bak-$(date +%Y%m%d-%H%M%S)"
@@ -154,80 +340,41 @@ install_opencode() {
 }
 
 install_claude() {
-  local settings="$TARGET_HOME/.claude/settings.json"
-  mkdir -p "$TARGET_HOME/.claude"
-  [ -f "$settings" ] && cp -p "$settings" "$settings.bak-$(date +%Y%m%d-%H%M%S)"
-  python3 - "$settings" "$BIN_LINK" <<'PY'
-import json, os, sys
-path, binlink = sys.argv[1], sys.argv[2]
-data = {}
-if os.path.exists(path):
-    try: data = json.load(open(path, encoding="utf-8"))
-    except Exception: data = {}
-hooks = data.setdefault("hooks", {})
-pre = hooks.setdefault("PreToolUse", [])
-cmd = f"{binlink} hook claude"
-# идемпотентность: убрать прежние группы agent-guard
-for g in pre:
-    if isinstance(g, dict) and isinstance(g.get("hooks"), list):
-        g["hooks"] = [h for h in g["hooks"] if not (isinstance(h, dict) and "agent-guard" in str(h.get("command", "")) or isinstance(h, dict) and str(h.get("command","")).endswith("hook claude"))]
-pre[:] = [g for g in pre if not (isinstance(g, dict) and isinstance(g.get("hooks"), list) and not g["hooks"])]
-pre.append({
-    "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob|PowerShell",
-    "hooks": [{"type": "command", "command": cmd, "timeout": 10}],
-})
-json.dump(data, open(path, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-PY
-  chmod 600 "$settings"
-  [ "$(id -u)" = 0 ] && chown "$TARGET_USER:$TARGET_USER" "$settings" 2>/dev/null || true
-  echo "   claude: хук PreToolUse добавлен в $settings"
+  local dir="$TARGET_HOME/.claude"
+  local settings="$dir/settings.json"
+  mkdir -p "$dir"
+  fix_owner "$dir"
+  merge_hooks claude "$settings" "$BIN_LINK" 0 || return 1
+  fix_owner "$settings"
   return 0
 }
 
 install_codex() {
   local dir="$TARGET_HOME/.codex"
-  mkdir -p "$dir"
   local file="$dir/hooks.json"
-  [ -f "$file" ] && cp -p "$file" "$file.bak-$(date +%Y%m%d-%H%M%S)"
-  python3 - "$file" "$BIN_LINK" <<'PY'
-import json, os, sys
-path, binlink = sys.argv[1], sys.argv[2]
-data = {}
-if os.path.exists(path):
-    try: data = json.load(open(path, encoding="utf-8"))
-    except Exception: data = {}
-hooks = data.setdefault("hooks", {})
-pre = hooks.setdefault("PreToolUse", [])
-for g in pre:
-    if isinstance(g, dict) and isinstance(g.get("hooks"), list):
-        g["hooks"] = [h for h in g["hooks"] if not (isinstance(h, dict) and ("agent-guard" in str(h.get("command", "")) or str(h.get("command","")).endswith("hook codex")))]
-pre[:] = [g for g in pre if not (isinstance(g, dict) and isinstance(g.get("hooks"), list) and not g["hooks"])]
-pre.append({
-    "matcher": ".*",
-    "hooks": [{"type": "command", "command": f"{binlink} hook codex", "timeout": 10}],
-})
-json.dump(data, open(path, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-PY
-  chmod 600 "$file"
-  [ "$(id -u)" = 0 ] && chown "$TARGET_USER:$TARGET_USER" "$file" 2>/dev/null || true
-  echo "   codex: хук PreToolUse добавлен в $file (Codex может запросить доверие хуку при первом запуске)"
+  mkdir -p "$dir"
+  fix_owner "$dir"
+  merge_hooks codex "$file" "$BIN_LINK" 0 || return 1
+  fix_owner "$file"
   return 0
 }
 
-chown_root
-
 did=0
 case "$HARNESS" in
-  opencode) install_opencode "$PROJECT" && did=1 ;;
-  claude)   install_claude && did=1 ;;
-  codex)    install_codex && did=1 ;;
-  all)      install_opencode "$PROJECT" && did=1; install_claude && did=1; install_codex && did=1 ;;
-  auto)
-    if [ -d "$PROJECT/.opencode" ]; then install_opencode "$PROJECT" && did=1; fi
-    if [ -d "$TARGET_HOME/.claude" ]; then install_claude && did=1; fi
-    if [ -d "$TARGET_HOME/.codex" ]; then install_codex && did=1; fi
+  opencode) install_opencode "$PROJECT"; did=1 ;;
+  claude)   install_claude; did=1 ;;
+  codex)    install_codex; did=1 ;;
+  all)
+    if [ -d "$PROJECT/.opencode" ]; then install_opencode "$PROJECT"; did=1; else echo "   opencode: нет $PROJECT/.opencode — пропуск"; fi
+    install_claude; did=1
+    install_codex; did=1
     ;;
-  none)     did=1; echo "   адаптеры не устанавливаются (--harness none)" ;;
+  auto)
+    if [ -d "$PROJECT/.opencode" ]; then install_opencode "$PROJECT"; did=1; fi
+    if [ -d "$TARGET_HOME/.claude" ] || command -v claude >/dev/null 2>&1; then install_claude; did=1; fi
+    if [ -d "$TARGET_HOME/.codex" ] || command -v codex >/dev/null 2>&1; then install_codex; did=1; fi
+    ;;
+  none) did=1; echo "   адаптеры не устанавливаются (--harness none)" ;;
   *) echo "неизвестный harness: $HARNESS" >&2; exit 2 ;;
 esac
 [ "$did" = 1 ] || echo "   адаптеры не установлены: укажи --harness opencode|claude|codex|all (для opencode — --project DIR с .opencode)"
