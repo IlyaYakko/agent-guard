@@ -1,30 +1,41 @@
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "fs"
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "fs"
 import { createHash } from "crypto"
+import os from "os"
 import path from "path"
 
 /**
  * agent-guard core — детерминированная политика для действий LLM-агента.
- * Извлечено из .opencode/plugins/guard.ts (19.12.2026), без привязки к harness.
+ * Не зависит от harness и конкретной машины; привязка задаётся политикой.
  *
  * Уровни:
  *   BLOCK — необратимое: отказ без обхода.
- *   SOFT  — «сетка»: отказ + три вопроса + безопасная альтернатива + право
- *           повторить с подтверждением `# guard-ack:<token> # guard-why: <почему>`.
- *   ALLOW — как раньше.
+ *   SOFT  — отказ + вопросы + безопасная альтернатива; повтор после подтверждения
+ *           `agent-guard ack --session <id> <token> "<why>"`.
+ *   ALLOW — разрешено.
  *
- * Политика: .opencode/policies/guard.json (читается на каждом вызове).
- * Логи: logs/guard.log (срабатывания), logs/guard-ack.log (подтверждения).
- * Ack-состояние: /var/lib/autodeploy/guard/acks/<session>/<token>.json (per-session/command).
- *
- * Перехват: ctx.permission.hook("evaluate") — решение; ctx.tool.hook("execute.before") — аудит.
+ * Состояние (подтверждения, логи) и проверка целостности — в runtime.ts.
  */
 
 export type Rule = { id: string; pattern: string; why: string; hint?: string }
-type AckCfg = { enabled?: boolean; windowMinutes?: number; minWhyChars?: number; telegramAlert?: boolean }
+type AckCfg = { enabled?: boolean; windowMinutes?: number; minWhyChars?: number }
+
+export type SecretInstallCfg = {
+  srcDir: string
+  destDir: string
+  mode?: string
+  owner?: string
+  group?: string
+  sudo?: boolean
+}
 
 export type Policy = {
   mode?: "log" | "enforce"
+  comment?: string
   ack?: AckCfg
+  /** Каталоги секретов: любое упоминание пути в команде — BLOCK. */
+  secretDirs?: string[]
+  /** Узкое разрешение штатной установки секрета из srcDir в destDir. */
+  secretInstall?: SecretInstallCfg
   allowCommands?: string[]
   block?: Rule[]
   soft?: Rule[]
@@ -35,6 +46,7 @@ export type Policy = {
 }
 
 type CompiledRule = Rule & { re: RegExp }
+type CompiledSecretInstall = SecretInstallCfg & { reOne: RegExp; reT: RegExp }
 export type CompiledPolicy = {
   raw: Policy
   mode: "log" | "enforce"
@@ -45,26 +57,37 @@ export type CompiledPolicy = {
   fileSoft: CompiledRule[]
   readBlock: CompiledRule[]
   readSoft: CompiledRule[]
+  secretRefs: RegExp[]
+  secretInstall?: CompiledSecretInstall
 }
 export type Verdict = { level: "allow" | "soft" | "block"; rule?: Rule; cmd?: string; path?: string }
 
-const BASH_TOOLS = ["bash", "shell", "sh", "powershell"]
-const FILE_TOOLS = ["edit", "write", "patch", "multiedit", "apply_patch", "applypatch"]
-const READ_TOOLS = ["read", "read-doc", "read_doc", "grep", "read-image", "read_image"]
 const ACK_RE = /#\s*guard-ack:\s*([a-f0-9]{6,16})/i
 const WHY_RE = /#\s*guard-why:\s*([^\n#]+)/i
 
-/**
- * Прямая ссылка на каталог секретов в ЛЮБОЙ позиции команды.
- * Закрывает обходы вида:
- *   bash -c 'cat /etc/autodeploy/secrets/x'
- *   node -e "...readFileSync('/etc/autodeploy/secrets/x')"
- *   p=/etc/autodeploy/secrets; cat $p/server.env
- *   cat /etc/autodeploy/secret*
- *   install /etc/autodeploy/secrets/x scratch/
- *   tee scratch/out < /etc/autodeploy/secrets/x
- */
-export const SECRETS_REF = /etc\/+(?:\.\/+)*autodeploy\/+(?:\.\/+)*secret/i
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+}
+
+function cleanDir(dir: string): string {
+  const d = String(dir ?? "").trim().replace(/\/+$/, "")
+  if (!d.startsWith("/") || d.split("/").includes("..")) throw new Error(`нужен абсолютный путь без «..»: ${dir}`)
+  return d
+}
+
+/** Шаблон пути каталога: допускает лишние «/» и вставки «./» (cat /etc//app/./secrets). */
+function secretDirPattern(dir: string): string {
+  const segs = cleanDir(dir).split("/").filter(Boolean).map(escapeRegExp)
+  if (!segs.length) throw new Error(`пустой каталог секретов: ${dir}`)
+  return "/+" + segs.join("/+(?:\\./+)*")
+}
+
+const RULE_SECRETS_ANYWHERE: Rule = {
+  id: "secrets-anywhere",
+  pattern: "",
+  why: "команда ссылается на каталог секретов в любой позиции (обёртка, интерпретатор, переменная, glob)",
+  hint: "значения секретов агенту не читаются; используй штатные скрипты",
+}
 
 /** Обёртки, внутри которых спрятана настоящая команда (последняя группа = она). */
 const INNER_PATTERNS: RegExp[] = [
@@ -90,20 +113,15 @@ export function expandCmd(cmd: string, depth = 0): string[] {
   return out
 }
 
-const RULE_SECRETS_ANYWHERE: Rule = {
-  id: "secrets-anywhere",
-  pattern: SECRETS_REF.source,
-  why: "команда ссылается на каталог секретов в любой позиции (обёртка, интерпретатор, переменная, glob)",
-  hint: "значения секретов агенту не читаются; штатные скрипты берут их сами из /etc/autodeploy/secrets",
-}
-
-/** Снимает кавычки/экранирование для проверки пути секретов (cat /etc/auto""deploy/secrets). */
+/** Снимает кавычки/экранирование для проверки пути секретов (cat /etc/sec""rets/x). */
 function dequote(s: string): string {
   return s.replace(/\\(.)/g, "$1").replace(/['"]/g, "")
 }
 
-function hasSecretRef(s: string): boolean {
-  return SECRETS_REF.test(s) || SECRETS_REF.test(dequote(s))
+function hasSecretRef(s: string, policy: CompiledPolicy): boolean {
+  if (!policy.secretRefs.length) return false
+  const plain = dequote(s)
+  return policy.secretRefs.some((re) => re.test(s) || (plain !== s && re.test(plain)))
 }
 
 export type ShellPart = { text: string; op: string }
@@ -467,7 +485,39 @@ function collectCommands(
 }
 
 function compileRules(list?: Rule[]): CompiledRule[] {
-  return (list ?? []).map((r) => ({ ...r, re: new RegExp(r.pattern, "i") }))
+  return (list ?? []).map((r, i) => {
+    if (!r || typeof r.pattern !== "string" || typeof r.id !== "string") throw new Error(`правило #${i + 1}: нужны id и pattern`)
+    return { ...r, re: new RegExp(r.pattern, "i") }
+  })
+}
+
+function compileSecretInstall(cfg: SecretInstallCfg): CompiledSecretInstall {
+  const srcDir = cleanDir(cfg.srcDir)
+  const destDir = cleanDir(cfg.destDir)
+  const ws = "[ \\t]+"
+  const name = "[A-Za-z0-9_][A-Za-z0-9._-]*"
+  const src = `${escapeRegExp(srcDir)}/${name}`
+  const dst = `${escapeRegExp(destDir)}/${name}`
+  const sudo = cfg.sudo === false ? "" : `(?:sudo${ws}-n${ws})?`
+  let prefix = `^${sudo}install${ws}`
+  if (cfg.mode) {
+    if (!/^[0-7]{3,4}$/.test(cfg.mode)) throw new Error(`secretInstall.mode: ${cfg.mode}`)
+    prefix += `-m${ws}${cfg.mode}${ws}`
+  }
+  if (cfg.owner) {
+    if (!/^[A-Za-z0-9_.-]+$/.test(cfg.owner)) throw new Error(`secretInstall.owner: ${cfg.owner}`)
+    prefix += `-o${ws}${escapeRegExp(cfg.owner)}${ws}`
+  }
+  if (cfg.group) {
+    if (!/^[A-Za-z0-9_.-]+$/.test(cfg.group)) throw new Error(`secretInstall.group: ${cfg.group}`)
+    prefix += `-g${ws}${escapeRegExp(cfg.group)}${ws}`
+  }
+  return {
+    srcDir,
+    destDir,
+    reOne: new RegExp(`${prefix}(${src})${ws}(${dst})$`),
+    reT: new RegExp(`${prefix}-t${ws}${escapeRegExp(destDir)}${ws}(${src}(?:${ws}${src})*)$`),
+  }
 }
 
 /**
@@ -475,6 +525,9 @@ function compileRules(list?: Rule[]): CompiledRule[] {
  * полное совпадение `^(?:pattern)$`, даже если в паттерне забыли ^...$.
  */
 export function compilePolicy(raw: Policy): CompiledPolicy {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("политика должна быть JSON-объектом")
+  const secretDirs = raw.secretDirs ?? []
+  if (!Array.isArray(secretDirs)) throw new Error("secretDirs должен быть массивом путей")
   return {
     raw,
     mode: raw.mode === "enforce" ? "enforce" : "log",
@@ -485,38 +538,27 @@ export function compilePolicy(raw: Policy): CompiledPolicy {
     fileSoft: compileRules(raw.fileSoft),
     readBlock: compileRules(raw.readBlock),
     readSoft: compileRules(raw.readSoft),
+    secretRefs: secretDirs.map((d) => new RegExp(secretDirPattern(d), "i")),
+    secretInstall: raw.secretInstall ? compileSecretInstall(raw.secretInstall) : undefined,
   }
 }
 
-const SECRET_INSTALL_WS = "[ \\t]+"
-const SECRET_INSTALL_NAME = "[A-Za-z0-9_][A-Za-z0-9._-]*"
-const SECRET_INSTALL_SRC = `/srv/autodeploy/scratch/${SECRET_INSTALL_NAME}`
-const SECRET_INSTALL_DST = `/etc/autodeploy/secrets/${SECRET_INSTALL_NAME}`
-const SECRET_INSTALL_PREFIX =
-  `^(?:sudo${SECRET_INSTALL_WS}-n${SECRET_INSTALL_WS})?install${SECRET_INSTALL_WS}` +
-  `-m${SECRET_INSTALL_WS}640${SECRET_INSTALL_WS}-o${SECRET_INSTALL_WS}root${SECRET_INSTALL_WS}` +
-  `-g${SECRET_INSTALL_WS}autodeploy${SECRET_INSTALL_WS}`
-const SECRET_INSTALL_ONE_RE = new RegExp(`${SECRET_INSTALL_PREFIX}(${SECRET_INSTALL_SRC})${SECRET_INSTALL_WS}(${SECRET_INSTALL_DST})$`)
-const SECRET_INSTALL_T_RE = new RegExp(
-  `${SECRET_INSTALL_PREFIX}-t${SECRET_INSTALL_WS}/etc/autodeploy/secrets${SECRET_INSTALL_WS}` +
-    `(${SECRET_INSTALL_SRC}(?:${SECRET_INSTALL_WS}${SECRET_INSTALL_SRC})*)$`,
-)
-
-function safeSecretSource(src: string): boolean {
+function safeSecretSource(src: string, inst: CompiledSecretInstall): boolean {
   if (src.includes("..")) return false
   try {
     const st = lstatSync(src)
     if (st.isSymbolicLink() || !st.isFile()) return false
+    const root = existsSync(inst.srcDir) ? realpathSync(inst.srcDir).replace(/\\/g, "/") : inst.srcDir
     const real = realpathSync(src).replace(/\\/g, "/")
-    if (!real.startsWith("/srv/autodeploy/scratch/")) return false
+    return real === root || real.startsWith(root + "/")
   } catch (e: any) {
     if (e?.code !== "ENOENT") return false
   }
   return true
 }
 
-function safeSecretTarget(dst: string): boolean {
-  if (dst.includes("..")) return false
+function safeSecretTarget(dst: string, inst: CompiledSecretInstall): boolean {
+  if (dst.includes("..") || !dst.startsWith(inst.destDir + "/")) return false
   try {
     const st = lstatSync(dst)
     if (st.isSymbolicLink() || !st.isFile()) return false
@@ -537,31 +579,30 @@ function safeSecretTargetDir(dir: string): boolean {
 }
 
 /**
- * Узкое исключение для штатного создания секрета (HARNESS_SERVER.md):
- *   [sudo -n] install -m 640 -o root -g autodeploy <scratch/file> <secrets/file>
- *   [sudo -n] install -m 640 -o root -g autodeploy -t /etc/autodeploy/secrets <scratch/files...>
- * Всё остальное с путём секретов (чтение, cp/mv/tee, редиректы, обёртки,
- * glob/переменные, source не из scratch, симлинк-источник) остаётся BLOCK.
+ * Узкое исключение: `[sudo -n] install -m <mode> -o <owner> -g <group> <srcDir/file> <destDir/file>`
+ * (или `-t <destDir> <srcDir/files...>`) строго по `secretInstall` из политики.
+ * Остальные обращения к каталогу секретов остаются BLOCK.
  */
-export function isSafeSecretInstall(cmd: string): boolean {
+export function isSafeSecretInstall(cmd: string, policy: CompiledPolicy): boolean {
+  const inst = policy.secretInstall
+  if (!inst) return false
   const s = cmd.trim()
   if (!s || /[\r\n]/.test(s)) return false
-  let m = s.match(SECRET_INSTALL_ONE_RE)
+  let m = s.match(inst.reOne)
   if (m) {
     const src = m[1]
     const dst = m[2]
     if (src.includes("..") || dst.includes("..")) return false
-    return safeSecretSource(src) && safeSecretTarget(dst)
+    return safeSecretSource(src, inst) && safeSecretTarget(dst, inst)
   }
-  m = s.match(SECRET_INSTALL_T_RE)
+  m = s.match(inst.reT)
   if (m) {
     const srcs = m[1].split(/[ \t]+/)
-    if (!srcs.length) return false
-    if (!safeSecretTargetDir("/etc/autodeploy/secrets")) return false
+    if (!srcs.length || !safeSecretTargetDir(inst.destDir)) return false
     for (const src of srcs) {
-      if (src.includes("..") || !safeSecretSource(src)) return false
+      if (src.includes("..") || !safeSecretSource(src, inst)) return false
       const base = src.slice(src.lastIndexOf("/") + 1)
-      if (!safeSecretTarget(`/etc/autodeploy/secrets/${base}`)) return false
+      if (!safeSecretTarget(`${inst.destDir}/${base}`, inst)) return false
     }
     return true
   }
@@ -569,9 +610,9 @@ export function isSafeSecretInstall(cmd: string): boolean {
 }
 
 export function inspectCmd(cmd: string, policy: CompiledPolicy): Verdict {
-  // Штатная запись секрета из scratch — единственное исключение из secrets-anywhere.
+  // Штатная запись секрета из разрешённого каталога — единственное исключение.
   // Проверяется только ВСЯ команда целиком (без &&, ;, подстановок и обёрток).
-  if (isSafeSecretInstall(cmd)) return { level: "allow" as const, rule: undefined }
+  if (isSafeSecretInstall(cmd, policy)) return { level: "allow" as const, rule: undefined }
 
   const collected = {
     texts: [] as string[],
@@ -580,14 +621,14 @@ export function inspectCmd(cmd: string, policy: CompiledPolicy): Verdict {
   }
   collectCommands(cmd, 0, collected, new Set())
 
-  // Секреты-где-угодно: исходная строка, без кавычек, все части и подстановки.
+  // Каталог секретов — в любой позиции: исходная строка, без кавычек, части и подстановки.
   const haystacks = [
     cmd,
     ...collected.texts,
     ...collected.atomics.map((t) => t.original),
     ...collected.pipelines.map((t) => t.original),
   ]
-  if (haystacks.some(hasSecretRef)) return { level: "block" as const, rule: RULE_SECRETS_ANYWHERE }
+  if (haystacks.some((h) => hasSecretRef(h, policy))) return { level: "block" as const, rule: RULE_SECRETS_ANYWHERE }
 
   const targets = [...collected.atomics, ...collected.pipelines]
   const allowed = (t: RuleTarget) =>
@@ -631,8 +672,7 @@ export function normPath(p: string, base: string): string {
   }
   s = s.replace(/\0/g, "").replace(/\\/g, "/")
   if (s === "~" || s.startsWith("~/")) {
-    const home = process.env.HOME ?? "/home/ai-admin"
-    s = path.join(home, s.slice(1))
+    s = path.join(process.env.HOME || os.homedir(), s.slice(1))
   }
   if (!s.startsWith("/")) s = path.resolve(base, s)
   s = path.normalize(s).replace(/\\/g, "/")
@@ -673,15 +713,17 @@ export function nowIso() {
 }
 
 export function ensureDir(p: string) {
-  if (!existsSync(p)) mkdirSync(p, { recursive: true })
+  if (!existsSync(p)) mkdirSync(p, { recursive: true, mode: 0o700 })
 }
 
 const LOG_MAX_BYTES = 2 * 1024 * 1024
 
 export function appendJson(file: string, rec: Record<string, unknown>) {
   try {
-    ensureDir(path.dirname(file))
-    // ротация: держим два файла (текущий + .1), иначе debug-лог растёт без предела
+    const dir = path.dirname(file)
+    ensureDir(dir)
+    try { chmodSync(dir, 0o700) } catch { /* ignore */ }
+    // ротация: держим два файла (текущий + .1), иначе лог растёт без предела
     try {
       if (statSync(file).size > LOG_MAX_BYTES) {
         try {
@@ -694,7 +736,8 @@ export function appendJson(file: string, rec: Record<string, unknown>) {
     } catch {
       /* файла ещё нет */
     }
-    appendFileSync(file, JSON.stringify(rec) + "\n")
+    appendFileSync(file, JSON.stringify(rec) + "\n", { mode: 0o600 })
+    try { chmodSync(file, 0o600) } catch { /* ignore */ }
   } catch {
     /* лог не должен ломать работу */
   }
@@ -717,7 +760,7 @@ export function joinArgv(argv: unknown[]): string {
     const script = "'" + a[2].replace(/'/g, "'\\''") + "'"
     return [sh, a[1], script, ...a.slice(3).map(shellArg)].join(" ")
   }
-  return a.map((x, i) => (i === 0 ? shellArg(x) : shellArg(x))).join(" ")
+  return a.map(shellArg).join(" ")
 }
 
 export function pickCommand(input: any): string | undefined {

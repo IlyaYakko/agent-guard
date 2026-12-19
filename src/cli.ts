@@ -13,14 +13,14 @@
  */
 import { createHash, randomInt, timingSafeEqual } from "crypto"
 import { execSync } from "child_process"
-import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from "fs"
+import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, unlinkSync, writeFileSync } from "fs"
 import path from "path"
 import os from "os"
 import {
   ackCfg, classifyTool, evaluateBash, evaluateFile, evaluateRead, evaluateToolPayload, guardPaths,
   loadCompiledPolicy, patchTargets, verifyIntegrity, verifySummary, writeAck, type GuardPaths, type Outcome,
 } from "./runtime"
-import { compilePolicy, inspectCmd, inspectFile, inspectRead, pickCommand, pickFilePath, asString } from "./core"
+import { compilePolicy, inspectCmd, inspectFile, inspectRead, isSafeSecretInstall, pickCommand, pickFilePath, asString } from "./core"
 
 const VERSION = "0.1.0"
 
@@ -28,6 +28,18 @@ function out(s: string) { process.stdout.write(s.endsWith("\n") ? s : s + "\n") 
 function err(s: string) { process.stderr.write(s.endsWith("\n") ? s : s + "\n") }
 
 function sha256Buf(buf: Buffer | string) { return createHash("sha256").update(buf).digest("hex") }
+
+function writeAtomic(file: string, data: string, mode = 0o644) {
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
+  try {
+    writeFileSync(tmp, data, { mode, flag: "wx" })
+    chmodSync(tmp, mode)
+    renameSync(tmp, file)
+  } catch (e) {
+    try { unlinkSync(tmp) } catch { /* ignore */ }
+    throw e
+  }
+}
 
 function usage(code = 0) {
   const text = [
@@ -52,31 +64,37 @@ function cmdHook(harness: string) {
   let raw = ""
   try { raw = readFileSync(0, "utf-8") } catch { raw = "" }
   let payload: any = {}
-  try { payload = raw.trim() ? JSON.parse(raw) : {} } catch (e: any) {
-    payload = {}
+  try {
+    payload = raw.trim() ? JSON.parse(raw) : {}
+  } catch (e: any) {
     denyJson(harness, `guard: ошибка разбора JSON хука: ${e?.message ?? e}`)
-    return
+    process.exit(0)
   }
-  const p = guardPaths()
-  let outcome: Outcome = { decision: "allow", level: "allow" }
+  try {
+    const p = guardPaths()
+    let outcome: Outcome = { decision: "allow", level: "allow" }
 
-  if (harness === "claude" || harness === "codex") {
-    outcome = evaluateToolPayload(p, harness, payload)
-  } else {
-    // OpenCode-совместимый payload: { tool, resources: [...], sessionID, cwd }
-    const tool = asString(payload?.tool) ?? asString(payload?.tool_name) ?? ""
-    const resources: string[] = Array.isArray(payload?.resources) ? payload.resources.map(String) : []
-    const session = asString(payload?.sessionID) ?? asString(payload?.session_id) ?? "default"
-    const cwd = asString(payload?.cwd) ?? process.cwd()
-    const kind = classifyTool(tool)
-    for (const r of resources.length ? resources : [""]) {
-      const opts = { tool, session, harness, cwd }
-      const o = kind === "bash" ? evaluateBash(p, r, opts) : kind === "file" ? evaluateFile(p, r, opts) : kind === "read" ? evaluateRead(p, r, opts) : { decision: "allow", level: "allow" } as Outcome
-      if (o.decision === "deny") { outcome = o; break }
+    if (harness === "claude" || harness === "codex") {
+      outcome = evaluateToolPayload(p, harness, payload)
+    } else {
+      // OpenCode-совместимый payload: { tool, resources: [...], sessionID, cwd }
+      const tool = asString(payload?.tool) ?? asString(payload?.tool_name) ?? ""
+      const resources: string[] = Array.isArray(payload?.resources) ? payload.resources.map(String) : []
+      const session = asString(payload?.sessionID) ?? asString(payload?.session_id) ?? "default"
+      const cwd = asString(payload?.cwd) ?? process.cwd()
+      const kind = classifyTool(tool)
+      for (const r of resources.length ? resources : [""]) {
+        const opts = { tool, session, harness, cwd }
+        const o = kind === "bash" ? evaluateBash(p, r, opts) : kind === "file" ? evaluateFile(p, r, opts) : kind === "read" ? evaluateRead(p, r, opts) : { decision: "allow", level: "allow" } as Outcome
+        if (o.decision === "deny") { outcome = o; break }
+      }
     }
-  }
 
-  if (outcome.decision === "deny") denyJson(harness, outcome.message ?? "guard: действие запрещено")
+    if (outcome.decision === "deny") denyJson(harness, outcome.message ?? "guard: действие запрещено")
+  } catch (e: any) {
+    // fail closed: ошибка хука не должна пропускать действие
+    denyJson(harness, `guard: BLOCK [error] внутренняя ошибка agent-guard (fail closed): ${String(e?.message ?? e).slice(0, 200)}`)
+  }
   process.exit(0)
 }
 
@@ -113,7 +131,10 @@ function cmdVerify() {
   const p = guardPaths()
   const s = verifySummary(p)
   out(`config:   ${s.config}`)
-  out(`manifest: ${s.manifest}${existsSync(s.manifest) ? ` (${s.lines} записей)` : " (нет — режим без проверки целостности)"}`)
+  const manifestNote = s.manifest === "none"
+    ? " (отключён: AGENT_GUARD_MANIFEST=none)"
+    : existsSync(s.manifest) ? ` (${s.lines} записей)` : " (нет файла — integrity FAILED)"
+  out(`manifest: ${s.manifest}${manifestNote}`)
   out(`integrity: ${s.ok ? "OK" : "FAILED"}`)
   for (const e of s.errors) out(`  ! ${e}`)
   process.exit(s.ok ? 0 : 1)
@@ -151,6 +172,8 @@ function cmdValidate(file?: string) {
 function runSelftest(): number {
   const policy = compilePolicy({
     mode: "enforce",
+    secretDirs: ["/etc/agent-guard-selftest/secrets"],
+    secretInstall: { srcDir: "/var/tmp/agent-guard-selftest-src", destDir: "/etc/agent-guard-selftest/secrets", mode: "640", owner: "root", group: "root" },
     allowCommands: ["^\\s*git\\s+(status|diff|log)\\b"],
     block: [
       { id: "rm-root", pattern: "^\\s*(sudo\\s+(-n\\s+)?)?rm\\s+-[a-zA-Z]*r[a-zA-Z]*\\s+/(\\s|$)", why: "рекурсивное удаление корня" },
@@ -175,12 +198,19 @@ function runSelftest(): number {
     ["git status", "allow", undefined],
     ["echo hi && cat /etc/hostname", "allow", undefined],
     ["bash -c 'reboot'", "soft", "reboot"],
+    ["cat /etc/agent-guard-selftest/secrets/x.env", "block", "secrets-anywhere"],
+    ["cat /etc//agent-guard-selftest/./secrets/x.env", "block", "secrets-anywhere"],
   ]
   for (const [cmd, want, rule] of checks) {
     const v = inspectCmd(cmd, policy)
     if (v.level !== want || (rule !== undefined && v.rule?.id !== rule)) {
       fail++; out(`FAIL cmd: ${cmd} → ${v.level}/${v.rule?.id}, ждали ${want}/${rule ?? "-"}`)
     }
+  }
+  const installOk = "sudo -n install -m 640 -o root -g root /var/tmp/agent-guard-selftest-src/a.env /etc/agent-guard-selftest/secrets/a.env"
+  if (!isSafeSecretInstall(installOk, policy)) { fail++; out("FAIL secretInstall: штатная установка отклонена") }
+  if (isSafeSecretInstall("sudo -n install -m 640 -o root -g root /tmp/evil/a.env /etc/agent-guard-selftest/secrets/a.env", policy)) {
+    fail++; out("FAIL secretInstall: источник вне srcDir разрешён")
   }
   for (const [f, want] of [["/etc/shadow", "block"], ["/srv/project/readme.md", "allow"]] as Array<[string, "allow" | "block"]>) {
     const v = inspectRead(f, policy, "/srv/project")
@@ -189,16 +219,21 @@ function runSelftest(): number {
   const wf = inspectFile("/etc/shadow", policy, "/srv/project")
   if (wf.level !== "block") { fail++; out(`FAIL write /etc/shadow → ${wf.level}, ждали block`) }
 
-  // ack-поток и per-session хранилище
-  const tmp = path.join(os.tmpdir(), `agent-guard-selftest-${process.pid}-${Date.now()}`)
+  // ack-поток, manifest fail-closed и per-session хранилище
+  let tmp = ""
   try {
-    mkdirSync(tmp, { recursive: true })
-    writeFileSync(path.join(tmp, "policy.json"), JSON.stringify({
+    tmp = path.join(os.tmpdir(), `agent-guard-selftest-${process.pid}-${Date.now()}`)
+    mkdirSync(tmp, { recursive: true, mode: 0o700 })
+    const polText = JSON.stringify({
       mode: "enforce",
       soft: [{ id: "test-soft", pattern: "^\\s*reboot\\s*$", why: "test" }],
       block: [], ack: { windowMinutes: 10, minWhyChars: 20 },
-    }))
-    const p: GuardPaths = { home: tmp, config: path.join(tmp, "policy.json"), manifest: path.join(tmp, "manifest.sha256"), state: tmp, logs: path.join(tmp, "logs"), acks: path.join(tmp, "acks"), audit: path.join(tmp, "audit.log") }
+    })
+    const polFile = path.join(tmp, "policy.json")
+    const manifestFile = path.join(tmp, "manifest.sha256")
+    writeFileSync(polFile, polText, { mode: 0o600 })
+    writeFileSync(manifestFile, `${sha256Buf(polText)}  ${polFile}\n`, { mode: 0o600 })
+    const p: GuardPaths = { home: tmp, config: polFile, manifest: manifestFile, state: tmp, logs: path.join(tmp, "logs"), acks: path.join(tmp, "acks"), audit: path.join(tmp, "audit.log") }
     const o1 = evaluateBash(p, "reboot", { tool: "Bash", session: "ses_test1", harness: "selftest" })
     if (o1.decision !== "deny" || o1.level !== "soft" || !o1.token) { fail++; out("FAIL ack: первый SOFT должен отказать и выдать токен") }
     const short = writeAck(p, "ses_test1", o1.token!, "коротко")
@@ -213,10 +248,24 @@ function runSelftest(): number {
     const o4 = evaluateBash(p, "reboot", { tool: "Bash", session: "ses_other", harness: "selftest" })
     if (o4.decision !== "deny") { fail++; out("FAIL ack: ack другой сессии не должен работать") }
     // целостность: подмена политики при манифесте → fail closed
-    writeFileSync(path.join(tmp, "manifest.sha256"), `${sha256Buf("other")}  ${p.config}\n`)
+    writeFileSync(manifestFile, `${sha256Buf("other")}  ${polFile}\n`, { mode: 0o600 })
     const o5 = evaluateBash(p, "git status", { tool: "Bash", session: "ses_test1", harness: "selftest" })
     if (o5.decision !== "deny" || o5.rule !== "integrity") { fail++; out("FAIL integrity: подмена политики должна давать deny/integrity") }
+    // битая политика при актуальном манифесте → fail closed
+    writeFileSync(polFile, "{broken", { mode: 0o600 })
+    writeFileSync(manifestFile, `${sha256Buf("{broken")}  ${polFile}\n`, { mode: 0o600 })
+    const o6 = evaluateBash(p, "git status", { tool: "Bash", session: "ses_test1", harness: "selftest" })
+    if (o6.decision !== "deny" || o6.rule !== "policy") { fail++; out("FAIL policy: битая политика должна давать deny/policy") }
+    // возвращаем валидную политику и проверяем отсутствие манифеста → fail closed
+    writeFileSync(polFile, polText, { mode: 0o600 })
+    const p2: GuardPaths = { ...p, manifest: path.join(tmp, "absent.manifest") }
+    const o7 = evaluateBash(p2, "git status", { tool: "Bash", session: "ses_test1", harness: "selftest" })
+    if (o7.decision !== "deny" || o7.rule !== "integrity") { fail++; out("FAIL integrity: отсутствие манифеста должно давать deny/integrity") }
+    // явное отключение (режим разработки) работает
+    const o8 = evaluateBash({ ...p2, manifest: "none" }, "reboot", { tool: "Bash", session: "ses_test1", harness: "selftest" })
+    if (o8.decision !== "deny" || o8.level !== "soft") { fail++; out("FAIL manifest=none: политика должна работать") }
   } catch (e: any) { fail++; out(`FAIL ack/integrity: ${e?.message ?? e}`) }
+  finally { if (tmp) try { rmSync(tmp, { recursive: true, force: true }) } catch { /* ignore */ } }
 
   out(`selftest: ${fail === 0 ? "OK" : "FAILED"} (провалов: ${fail})`)
   return fail
@@ -280,9 +329,8 @@ function cmdPolicySet(file?: string) {
   // запись политики и обновление манифеста
   const rootDir = path.dirname(p.config)
   try { mkdirSync(rootDir, { recursive: true }) } catch { /* ignore */ }
-  writeFileSync(p.config, candText)
-  try { chmodSync(p.config, 0o644) } catch { /* ignore */ }
-  if (existsSync(p.manifest)) {
+  writeAtomic(p.config, candText, 0o644)
+  if (p.manifest && p.manifest !== "none" && existsSync(p.manifest)) {
     const lines = readFileSync(p.manifest, "utf-8").split(/\r?\n/).filter((l) => l.trim())
     const h = sha256Buf(candText)
     let replaced = false
@@ -292,8 +340,7 @@ function cmdPolicySet(file?: string) {
       return l
     })
     if (!replaced) next.push(`${h}  ${p.config}`)
-    writeFileSync(p.manifest, next.join("\n") + "\n")
-    try { chmodSync(p.manifest, 0o644) } catch { /* ignore */ }
+    writeAtomic(p.manifest, next.join("\n") + "\n", 0o644)
   }
   const auditFile = process.env.AGENT_GUARD_AUDIT_LOG || "/var/log/agent-guard-policy.log"
   try {

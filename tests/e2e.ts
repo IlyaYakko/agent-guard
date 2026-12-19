@@ -1,11 +1,11 @@
 #!/usr/bin/env bun
 /**
- * e2e-проверка agent-guard CLI: hook (Claude/Codex), ack, integrity.
+ * e2e-проверка agent-guard CLI: hook (Claude/Codex), ack, integrity/policy fail-closed, секреты.
  * Ничего не выполняет из проверяемых команд. Temp — AGENT_GUARD_TEST_TMP или os.tmpdir().
  */
 import { spawnSync } from "child_process"
 import { createHash } from "crypto"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs"
 import os from "os"
 import path from "path"
 
@@ -17,10 +17,17 @@ const POLICY = path.join(TMP, "policy.json")
 const MANIFEST = path.join(TMP, "manifest.sha256")
 const CLI = path.join(ROOT, "src", "cli.ts")
 writeFileSync(POLICY, readFileSync(path.join(ROOT, "policy.example.json"), "utf-8"))
+function manifestOf(text: string) {
+  return `${createHash("sha256").update(text).digest("hex")}  ${POLICY}\n`
+}
+function writeManifest() {
+  writeFileSync(MANIFEST, manifestOf(readFileSync(POLICY, "utf-8")))
+}
+writeManifest()
 const env: Record<string, string> = {
   ...Object.fromEntries(Object.entries(process.env).filter(([, v]) => typeof v === "string")) as Record<string, string>,
   AGENT_GUARD_CONFIG: POLICY,
-  AGENT_GUARD_MANIFEST: path.join(TMP, "absent.manifest"),
+  AGENT_GUARD_MANIFEST: MANIFEST,
   AGENT_GUARD_STATE: STATE,
   AGENT_GUARD_HOME: TMP,
 }
@@ -57,6 +64,14 @@ check("claude block read shadow", denyReason(r.out).includes("read-shadow"), r.o
 r = hook("claude", p("Write", { file_path: "/etc/netplan/01-netcfg.yaml", content: "x" }))
 check("claude deny write netplan", denyReason(r.out).includes("write-netplan"), r.out)
 
+// secretsDirs из политики: упоминание каталога секретов — BLOCK в любой позиции
+r = hook("claude", p("Bash", { command: "cat /etc/autodeploy/secrets/test.env" }))
+check("claude block secret dir cat", denyReason(r.out).includes("secrets-anywhere"), r.out)
+r = hook("claude", p("Bash", { command: "echo /etc//autodeploy/./secrets" }))
+check("claude block secret dir in echo", denyReason(r.out).includes("secrets-anywhere"), r.out)
+r = hook("claude", p("Bash", { command: "git status" }))
+check("claude unrelated path allowed", r.out === "", r.out)
+
 r = hook("claude", p("Bash", { command: "reboot" }))
 const soft = denyReason(r.out)
 const m = soft.match(/agent-guard ack --session (\S+) ([a-f0-9]+)/)
@@ -85,19 +100,35 @@ r = hook("codex", p("shell", { command: "git status" }, "ses_codex"))
 check("codex allow git status", r.out === "", r.out)
 
 // Целостность: манифест → подмена политики → fail closed
-const hash = createHash("sha256").update(readFileSync(POLICY)).digest("hex")
-writeFileSync(MANIFEST, `${hash}  ${POLICY}\n`)
-env.AGENT_GUARD_MANIFEST = MANIFEST
 r = hook("claude", p("Bash", { command: "git status" }))
 check("integrity ok before tamper", r.out === "", r.out)
-const saved = readFileSync(POLICY, "utf-8")
-writeFileSync(POLICY, saved + " ")
+const savedPolicy = readFileSync(POLICY, "utf-8")
+writeFileSync(POLICY, savedPolicy + " ")
 r = hook("claude", p("Bash", { command: "git status" }))
 check("integrity tamper → deny on safe cmd", denyReason(r.out).includes("[integrity]"), r.out)
 check("verify fails", run(["verify"]).code === 1)
-writeFileSync(POLICY, saved)
+writeFileSync(POLICY, savedPolicy)
+writeManifest()
 r = hook("claude", p("Bash", { command: "git status" }))
 check("integrity restored", r.out === "", r.out)
+
+// Манифест отсутствует → fail closed (нет «режима без проверки»)
+const savedManifest = readFileSync(MANIFEST, "utf-8")
+rmSync(MANIFEST)
+r = hook("claude", p("Bash", { command: "git status" }))
+check("missing manifest → deny integrity", r.code === 0 && denyReason(r.out).includes("[integrity]"), r.out)
+check("verify fails without manifest", run(["verify"]).code === 1)
+writeFileSync(MANIFEST, savedManifest)
+
+// Битая политика при актуальном манифесте → fail closed [policy]
+writeFileSync(POLICY, "{broken")
+writeManifest()
+r = hook("claude", p("Bash", { command: "git status" }))
+check("broken policy → deny policy", r.code === 0 && denyReason(r.out).includes("[policy]"), r.out)
+writeFileSync(POLICY, savedPolicy)
+writeManifest()
+r = hook("claude", p("Bash", { command: "git status" }))
+check("policy restored", r.out === "", r.out)
 
 rmSync(TMP, { recursive: true, force: true })
 console.log(fail === 0 ? "e2e: OK" : `e2e: FAILED (${fail})`)

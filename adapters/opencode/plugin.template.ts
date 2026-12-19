@@ -30,14 +30,14 @@ export default Plugin.define({
           : evaluateRead(p, r, opts)
         if (o.decision === "deny") { deny = o; break }
       }
-      // «curl … | sh»: ресурсы приходят разбитыми на части
+      // «curl … | sh»: OpenCode присылает ресурсы разбитыми на части — склеиваем
+      // пайп и отдаём в то же ядро, чтобы работали политика, ack-токен и журнал.
       if (!deny && kind === "bash") {
         const fetch = resources.some((r) => /^\s*(sudo\s+(-n\s+)?)?(curl|wget)\b/.test(r))
         const shell = resources.some((r) => /^\s*(sudo\s+(-n\s+)?)?(sh|bash|zsh)\s*$/.test(r))
         if (fetch && shell) {
-          e.effect = "deny"
-          e.message = "guard: SOFT-BLOCK [curl-sh] выполнение скачанного скрипта. Скачай файл, прочитай его и выполни осознанно."
-          return
+          const o = evaluateBash(p, resources.join(" | "), opts)
+          if (o.decision === "deny") deny = o
         }
       }
       if (deny) {
@@ -47,7 +47,8 @@ export default Plugin.define({
     })
 
     await ctx.tool.hook("execute.before", async (e: any) => {
-      // Вторая линия для чтения: кастомные тулы (read-doc и др.) могут не иметь permission.evaluate.
+      // Вторая линия только для BLOCK-чтения: у кастомных тулов (read-doc и др.)
+      // может не быть permission.evaluate. SOFT здесь не подтверждается — не трогаем.
       const tool = asString(e?.tool) ?? ""
       if (classifyTool(tool) !== "read") return
       const target = pickFilePath(e?.input) ?? pickCommand(e?.input)

@@ -37,10 +37,29 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+normalize_path() {
+  local p="$1"
+  case "$p" in /*) ;; *) p="$PWD/$p" ;; esac
+  realpath -m -- "$p"
+}
+validate_sys_path() {
+  case "$1" in
+    *[!A-Za-z0-9_./@+-]*|"") echo "недопустимый путь для системной установки: $1" >&2; exit 2 ;;
+  esac
+}
+PREFIX="$(normalize_path "$PREFIX")"
+ETC_DIR="$(normalize_path "$ETC_DIR")"
+BIN_DIR="$(normalize_path "$BIN_DIR")"
+validate_sys_path "$PREFIX"
+validate_sys_path "$ETC_DIR"
+validate_sys_path "$BIN_DIR"
+
 [ "$NO_ROOT" = 1 ] || { [ "$(id -u)" = 0 ] || { echo "нужен root: sudo $0 ..." >&2; exit 1; }; }
 [ -n "$POLICY_FILE" ] || POLICY_FILE="$SRC_DIR/policy.example.json"
 [ -f "$POLICY_FILE" ] || { echo "нет политики: $POLICY_FILE" >&2; exit 1; }
+POLICY_FILE="$(realpath -- "$POLICY_FILE")"
 command -v bun >/dev/null || { echo "нужен bun в PATH" >&2; exit 1; }
+bun "$SRC_DIR/src/cli.ts" validate "$POLICY_FILE" >/dev/null || { echo "политика не прошла validate: $POLICY_FILE" >&2; exit 1; }
 
 if [ -z "$TARGET_HOME" ]; then
   if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
@@ -62,12 +81,13 @@ if [ -f "$SRC_DIR/scripts/confirm-homeserver.sh" ]; then
   install -m 755 "$SRC_DIR/scripts/confirm-homeserver.sh" "$PREFIX/bin/confirm-homeserver.sh"
 fi
 
-# Обёртка CLI (запоминает пути установки)
+# Обёртка CLI (запоминает пути установки; env агента их не переопределяет)
 cat > "$PREFIX/bin/agent-guard" <<EOF
 #!/usr/bin/env bash
-export AGENT_GUARD_HOME="\${AGENT_GUARD_HOME:-$PREFIX}"
-export AGENT_GUARD_CONFIG="\${AGENT_GUARD_CONFIG:-$ETC_DIR/policy.json}"
-export AGENT_GUARD_MANIFEST="\${AGENT_GUARD_MANIFEST:-$ETC_DIR/manifest.sha256}"
+# Пути зафиксированы установщиком: AGENT_GUARD_HOME/CONFIG/MANIFEST из env игнорируются.
+export AGENT_GUARD_HOME="$PREFIX"
+export AGENT_GUARD_CONFIG="$ETC_DIR/policy.json"
+export AGENT_GUARD_MANIFEST="$ETC_DIR/manifest.sha256"
 exec bun "$PREFIX/src/cli.ts" "\$@"
 EOF
 chmod 755 "$PREFIX/bin/agent-guard"
@@ -106,6 +126,7 @@ MANIFEST="$ETC_DIR/manifest.sha256"
             "$PREFIX/adapters/opencode/plugin.template.ts" \
             "$ETC_DIR/policy.json"
   if [ -f "$ETC_DIR/confirm.conf" ]; then sha256sum "$ETC_DIR/confirm.conf"; fi
+  if [ -f "$PREFIX/bin/confirm-homeserver.sh" ]; then sha256sum "$PREFIX/bin/confirm-homeserver.sh"; fi
 } > "$MANIFEST"
 chmod 644 "$MANIFEST"
 
@@ -157,7 +178,7 @@ pre.append({
 })
 json.dump(data, open(path, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
 PY
-  chmod 644 "$settings"
+  chmod 600 "$settings"
   [ "$(id -u)" = 0 ] && chown "$TARGET_USER:$TARGET_USER" "$settings" 2>/dev/null || true
   echo "   claude: хук PreToolUse добавлен в $settings"
   return 0
@@ -187,7 +208,7 @@ pre.append({
 })
 json.dump(data, open(path, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
 PY
-  chmod 644 "$file"
+  chmod 600 "$file"
   [ "$(id -u)" = 0 ] && chown "$TARGET_USER:$TARGET_USER" "$file" 2>/dev/null || true
   echo "   codex: хук PreToolUse добавлен в $file (Codex может запросить доверие хуку при первом запуске)"
   return 0

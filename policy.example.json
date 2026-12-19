@@ -1,11 +1,18 @@
 {
   "mode": "enforce",
-  "comment": "Уровни: block (без обхода) · soft (отказ + 3 вопроса + ack-токен) · allow. Файл читается на каждом вызове.",
+  "comment": "Пример политики для homeserver AutoDeploy (уровни: block — без обхода, soft — отказ + ack-токен, allow). На другой машине поправь пути и правила под себя.",
+  "secretDirs": ["/etc/autodeploy/secrets"],
+  "secretInstall": {
+    "srcDir": "/srv/autodeploy/scratch",
+    "destDir": "/etc/autodeploy/secrets",
+    "mode": "640",
+    "owner": "root",
+    "group": "autodeploy"
+  },
   "ack": {
     "enabled": true,
     "windowMinutes": 10,
-    "minWhyChars": 20,
-    "telegramAlert": false
+    "minWhyChars": 20
   },
   "allowCommands": [
     "^(?:sudo\\s+(?:-n\\s+)?)?(?:(?:bash|sh)\\s+)?(?:/srv/autodeploy/)?tools/(?:port-failover|net-lan-switch|netplan-swap-ports|net-wifi-restore|net-back-to-usb-wifi|deadhand-lan-mode|fix-funnel-tls)\\.sh(?:\\s[\\s\\S]*)?$",
