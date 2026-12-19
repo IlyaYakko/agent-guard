@@ -206,7 +206,7 @@ case "$HARNESS" in
     if [ -d "$TARGET_HOME/.claude" ]; then install_claude && did=1; fi
     if [ -d "$TARGET_HOME/.codex" ]; then install_codex && did=1; fi
     ;;
-  none)     echo "   адаптеры не устанавливаются (--harness none)"; ;;
+  none)     did=1; echo "   адаптеры не устанавливаются (--harness none)" ;;
   *) echo "неизвестный harness: $HARNESS" >&2; exit 2 ;;
 esac
 [ "$did" = 1 ] || echo "   адаптеры не установлены: укажи --harness opencode|claude|codex|all (для opencode — --project DIR с .opencode)"
