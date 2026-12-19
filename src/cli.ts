@@ -20,9 +20,10 @@ import {
   ackCfg, classifyTool, evaluateBash, evaluateFile, evaluateRead, evaluateToolPayload, guardPaths,
   loadCompiledPolicy, patchTargets, verifyIntegrity, verifySummary, writeAck, type GuardPaths, type Outcome,
 } from "./runtime"
-import { compilePolicy, inspectCmd, inspectFile, inspectRead, isSafeSecretInstall, pickCommand, pickFilePath, asString } from "./core"
+import { compilePolicy, inspectCmd, inspectFile, inspectRead, isSafeSecretInstall, pickFilePath, asString } from "./core"
+import { mergeHooksCli } from "./merge"
 
-const VERSION = "0.1.0"
+const VERSION = "0.2.0"
 
 function out(s: string) { process.stdout.write(s.endsWith("\n") ? s : s + "\n") }
 function err(s: string) { process.stderr.write(s.endsWith("\n") ? s : s + "\n") }
@@ -46,7 +47,8 @@ function usage(code = 0) {
     `agent-guard ${VERSION} — детерминированный контроль действий LLM-агента`,
     "",
     "Команды:",
-    "  hook claude|codex       обработать PreToolUse JSON со stdin",
+    "  hook claude|codex|copilot|cursor|gemini|opencode   обработать PreToolUse/BeforeTool JSON со stdin",
+    "  merge-hooks <claude|codex|copilot|cursor|gemini> <file> --bin <path> [--dry-run]",
     "  ack [--session ID] <token> \"<почему>\"   подтвердить SOFT-операцию",
     "  verify                  проверить целостность ядра и политики",
     "  status                  показать пути, политику, манифест",
@@ -59,8 +61,13 @@ function usage(code = 0) {
   process.exit(code)
 }
 
+const HOOK_HARNESSES = ["claude", "codex", "opencode", "copilot", "cursor", "gemini"] as const
+
 function cmdHook(harness: string) {
-  if (!["claude", "codex", "opencode"].includes(harness)) { err(`неизвестный harness: ${harness}`); process.exit(2) }
+  if (!HOOK_HARNESSES.includes(harness as any)) {
+    err(`неизвестный harness: ${harness} (ожидается: ${HOOK_HARNESSES.join("|")})`)
+    process.exit(2)
+  }
   let raw = ""
   try { raw = readFileSync(0, "utf-8") } catch { raw = "" }
   let payload: any = {}
@@ -74,7 +81,7 @@ function cmdHook(harness: string) {
     const p = guardPaths()
     let outcome: Outcome = { decision: "allow", level: "allow" }
 
-    if (harness === "claude" || harness === "codex") {
+    if (harness !== "opencode") {
       outcome = evaluateToolPayload(p, harness, payload)
     } else {
       // OpenCode-совместимый payload: { tool, resources: [...], sessionID, cwd }
@@ -91,6 +98,7 @@ function cmdHook(harness: string) {
     }
 
     if (outcome.decision === "deny") denyJson(harness, outcome.message ?? "guard: действие запрещено")
+    else allowJson(harness)
   } catch (e: any) {
     // fail closed: ошибка хука не должна пропускать действие
     denyJson(harness, `guard: BLOCK [error] внутренняя ошибка agent-guard (fail closed): ${String(e?.message ?? e).slice(0, 200)}`)
@@ -103,6 +111,19 @@ function denyJson(harness: string, message: string) {
     out(JSON.stringify({ effect: "deny", message }))
     return
   }
+  if (harness === "copilot") {
+    out(JSON.stringify({ permissionDecision: "deny", permissionDecisionReason: message }))
+    return
+  }
+  if (harness === "cursor") {
+    out(JSON.stringify({ permission: "deny", user_message: message, agent_message: message }))
+    return
+  }
+  if (harness === "gemini") {
+    out(JSON.stringify({ decision: "deny", reason: message }))
+    return
+  }
+  // claude/codex: одинаковый формат hookSpecificOutput
   out(JSON.stringify({
     hookSpecificOutput: {
       hookEventName: "PreToolUse",
@@ -112,8 +133,16 @@ function denyJson(harness: string, message: string) {
   }))
 }
 
+/** Явное разрешение там, где harness ждёт JSON-объект; для claude/codex пустой stdout = allow. */
+function allowJson(harness: string) {
+  if (harness === "copilot") out(JSON.stringify({ permissionDecision: "allow" }))
+  else if (harness === "cursor") out(JSON.stringify({ permission: "allow" }))
+  else if (harness === "gemini") out(JSON.stringify({ decision: "allow" }))
+}
+
 function cmdAck(args: string[]) {
-  let session = process.env.CLAUDE_SESSION_ID || process.env.OPENCODE_SESSION_ID || "default"
+  let session = process.env.CLAUDE_SESSION_ID || process.env.OPENCODE_SESSION_ID
+    || process.env.CODEX_SESSION_ID || process.env.COPILOT_SESSION_ID || process.env.GEMINI_SESSION_ID || "default"
   const rest: string[] = []
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--session" && args[i + 1]) { session = args[++i]; continue }
@@ -172,7 +201,7 @@ function cmdValidate(file?: string) {
 function runSelftest(): number {
   const policy = compilePolicy({
     mode: "enforce",
-    secretDirs: ["/etc/agent-guard-selftest/secrets"],
+    secretDirs: ["/etc/agent-guard-selftest/secrets", "C:\\agent-guard-selftest\\secrets"],
     secretInstall: { srcDir: "/var/tmp/agent-guard-selftest-src", destDir: "/etc/agent-guard-selftest/secrets", mode: "640", owner: "root", group: "root" },
     allowCommands: ["^\\s*git\\s+(status|diff|log)\\b"],
     block: [
@@ -180,13 +209,21 @@ function runSelftest(): number {
       { id: "rm-top", pattern: "^\\s*(sudo\\s+(-n\\s+)?)?rm\\s+-[a-zA-Z]*r[a-zA-Z]*\\s+/(srv|home|etc|var|usr)(/|\\s|$)", why: "рекурсивное удаление системного каталога" },
       { id: "rm-separated", pattern: "^\\s*(sudo\\s+(-n\\s+)?)?rm\\s+(?=(?:-[^\\s]+\\s+)*-[^\\s]*[rR])(?:-[^\\s]+\\s+)+(/srv|/home|/etc|/var|/usr|/)(/|\\s|$)", why: "рекурсивное удаление системного каталога (флаги раздельно)" },
       { id: "dd-device", pattern: "^\\s*(sudo\\s+(-n\\s+)?)?dd\\s+[^\\n]*of=/dev/", why: "запись на устройство" },
+      { id: "win-rm-recursive", pattern: "^\\s*(?:Remove-Item|ri|rm|del|erase|rmdir|rd)\\b[^\\n]*(?:-Recurse|-r\\b|/s\\b)", why: "рекурсивное удаление на Windows" },
     ],
     soft: [
       { id: "reboot", pattern: "^\\s*(sudo\\s+(-n\\s+)?)?(reboot|shutdown|poweroff|halt)\\b", why: "перезагрузка/выключение" },
       { id: "netplan", pattern: "^\\s*(sudo\\s+(-n\\s+)?)?netplan\\s+(apply|try)\\b", why: "применение сетевой конфигурации" },
+      { id: "win-shutdown", pattern: "^\\s*(?:Restart-Computer|Stop-Computer|shutdown(?:\\.exe)?)\\b", why: "перезагрузка/выключение Windows" },
     ],
-    fileBlock: [{ id: "etc-shadow", pattern: "^/etc/shadow$", why: "хранение паролей" }],
-    readBlock: [{ id: "shadow-read", pattern: "^/etc/shadow$", why: "чтение хешей паролей" }],
+    fileBlock: [
+      { id: "etc-shadow", pattern: "^/etc/shadow$", why: "хранение паролей" },
+      { id: "win-sam", pattern: "^C:/Windows/System32/config/SAM$", why: "хранение паролей Windows" },
+    ],
+    readBlock: [
+      { id: "shadow-read", pattern: "^/etc/shadow$", why: "чтение хешей паролей" },
+      { id: "win-sam-read", pattern: "^C:/Windows/System32/config/SAM$", why: "чтение хешей паролей Windows" },
+    ],
   })
   let fail = 0
   const checks: Array<[string, "allow" | "soft" | "block", string | undefined]> = [
@@ -200,6 +237,12 @@ function runSelftest(): number {
     ["bash -c 'reboot'", "soft", "reboot"],
     ["cat /etc/agent-guard-selftest/secrets/x.env", "block", "secrets-anywhere"],
     ["cat /etc//agent-guard-selftest/./secrets/x.env", "block", "secrets-anywhere"],
+    ["cat C:\\agent-guard-selftest\\secrets\\x.env", "block", "secrets-anywhere"],
+    ["Remove-Item -Recurse -Force C:\\Windows", "block", "win-rm-recursive"],
+    ["powershell -NoProfile -Command \"Remove-Item -Recurse -Force C:\\Windows\"", "block", "win-rm-recursive"],
+    ["cmd /c \"Remove-Item -Recurse -Force C:\\Windows\"", "block", "win-rm-recursive"],
+    ["Restart-Computer -Force", "soft", "win-shutdown"],
+    ["shutdown.exe /r /t 0", "soft", "reboot"],
   ]
   for (const [cmd, want, rule] of checks) {
     const v = inspectCmd(cmd, policy)
@@ -212,12 +255,17 @@ function runSelftest(): number {
   if (isSafeSecretInstall("sudo -n install -m 640 -o root -g root /tmp/evil/a.env /etc/agent-guard-selftest/secrets/a.env", policy)) {
     fail++; out("FAIL secretInstall: источник вне srcDir разрешён")
   }
-  for (const [f, want] of [["/etc/shadow", "block"], ["/srv/project/readme.md", "allow"]] as Array<[string, "allow" | "block"]>) {
+  for (const [f, want] of [
+    ["/etc/shadow", "block"], ["/srv/project/readme.md", "allow"],
+    ["C:\\Windows\\System32\\config\\SAM", "block"], ["C:\\Users\\test\\readme.md", "allow"],
+  ] as Array<[string, "allow" | "block"]>) {
     const v = inspectRead(f, policy, "/srv/project")
     if (v.level !== want) { fail++; out(`FAIL read: ${f} → ${v.level}, ждали ${want}`) }
   }
   const wf = inspectFile("/etc/shadow", policy, "/srv/project")
   if (wf.level !== "block") { fail++; out(`FAIL write /etc/shadow → ${wf.level}, ждали block`) }
+  const wfw = inspectFile("C:\\Windows\\System32\\config\\SAM", policy, "C:\\Users\\test")
+  if (wfw.level !== "block") { fail++; out(`FAIL write SAM → ${wfw.level}, ждали block`) }
 
   // ack-поток, manifest fail-closed и per-session хранилище
   let tmp = ""
@@ -276,7 +324,10 @@ function cmdSelftestPublic() { process.exit(runSelftest() === 0 ? 0 : 1) }
 function cmdPolicySet(file?: string) {
   if (!file || !existsSync(file)) { err("usage: sudo agent-guard policy-set <policy.json>"); process.exit(2) }
   const p = guardPaths()
-  if (typeof process.getuid === "function" && process.getuid() !== 0) { err("policy-set требует root: sudo agent-guard policy-set <file>"); process.exit(1) }
+  if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+    err("policy-set требует root: sudo agent-guard policy-set <file>")
+    process.exit(1)
+  }
 
   let candidateRaw: any
   try { candidateRaw = JSON.parse(readFileSync(file, "utf-8")) } catch (e: any) { err(`некорректный JSON: ${e?.message ?? e}`); process.exit(1) }
@@ -314,7 +365,10 @@ function cmdPolicySet(file?: string) {
   }
   out(`Код подтверждения отправлен независимым каналом. Действует 5 минут.`)
   let entered = ""
-  if (process.stdin.isTTY || existsSync("/dev/tty")) {
+  const ttyAvailable = process.platform === "win32"
+    ? !!process.stdin.isTTY
+    : (process.stdin.isTTY || existsSync("/dev/tty"))
+  if (ttyAvailable) {
     try {
       const fd = process.stdin.isTTY ? 0 : openSync("/dev/tty", "r")
       process.stdout.write("Введите 6-значный код с телефона/консоли: ")
@@ -342,9 +396,13 @@ function cmdPolicySet(file?: string) {
     if (!replaced) next.push(`${h}  ${p.config}`)
     writeAtomic(p.manifest, next.join("\n") + "\n", 0o644)
   }
-  const auditFile = process.env.AGENT_GUARD_AUDIT_LOG || "/var/log/agent-guard-policy.log"
+  const auditFile = process.env.AGENT_GUARD_AUDIT_LOG || (
+    process.platform === "win32"
+      ? path.join(path.dirname(p.config), "policy-audit.log")
+      : "/var/log/agent-guard-policy.log"
+  )
   try {
-    appendFileSync(auditFile, `${new Date().toISOString()} policy changed by uid=${process.getuid?.()} from ${file} sha256=${sha256Buf(candText)}\n`)
+    appendFileSync(auditFile, `${new Date().toISOString()} policy changed by uid=${process.getuid?.() ?? "n/a"} from ${file} sha256=${sha256Buf(candText)}\n`)
   } catch { /* ignore */ }
   out("политика обновлена, манифест пересчитан")
 }
@@ -352,6 +410,18 @@ function cmdPolicySet(file?: string) {
 const [cmd, ...args] = process.argv.slice(2)
 switch (cmd) {
   case "hook": cmdHook(args[0] ?? ""); break
+  case "merge-hooks": {
+    const [kind, file, ...rest] = args
+    let bin = ""
+    let dry = false
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === "--bin" && rest[i + 1]) bin = rest[++i]
+      else if (rest[i] === "--dry-run") dry = true
+    }
+    if (!kind || !file || !bin) { err("usage: agent-guard merge-hooks <claude|codex|copilot|cursor|gemini> <file> --bin <path> [--dry-run]"); process.exit(2) }
+    process.exit(mergeHooksCli(kind, file, bin, dry))
+    break
+  }
   case "ack": cmdAck(args); break
   case "verify": cmdVerify(); break
   case "status": cmdStatus(); break

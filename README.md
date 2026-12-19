@@ -1,8 +1,9 @@
 # agent-guard — детерминированный контроль действий LLM-агента
 
-> **Статус v0.1.0 — Linux only** (включая WSL). Установка и пути рассчитаны на Linux
-> (`/opt`, `/etc`, `/usr/local`); нативный Windows и macOS требуют отдельного установщика
-> и переноса путей — в разработке. Для Windows-машин пока используйте WSL.
+> **Версии:** `v0.1.0` (тег `v0.1.0-linux-only`) — **Linux only (WSL)**, исходная проверенная версия.
+> Текущая ветка `main` (`v0.2.0`, в разработке) добавляет **Linux + macOS** (`install.sh`) и
+> **нативный Windows без WSL** (`install.ps1`, `policy.windows.example.json`), а также адаптеры
+> для топ-5 harness. Linux-тесты зелёные; живой прогон на Windows ожидается.
 
 Репозиторий: <https://github.com/IlyaYakko/agent-guard> (MIT; public).
 
@@ -17,7 +18,10 @@
 - **OpenCode** — плагин `.opencode/plugins/agent-guard.ts` (хук `permission.evaluate`);
 - **Claude Code** — хук `PreToolUse` в `~/.claude/settings.json`;
 - **Codex CLI** — хук `PreToolUse` в `~/.codex/hooks.json`;
-- любой другой harness — через `agent-guard hook <harness>` (JSON PreToolUse со stdin).
+- **GitHub Copilot CLI** — `preToolUse` в `~/.copilot/hooks/agent-guard.json` (Windows: `%USERPROFILE%\.copilot\hooks\agent-guard.json`);
+- **Cursor** — `preToolUse` в `.cursor/hooks.json` (проект) или `~/.cursor/hooks.json`;
+- **Gemini CLI** — `BeforeTool` в `~/.gemini/settings.json`;
+- любой другой harness — через `agent-guard hook <harness>` (JSON PreToolUse/BeforeTool со stdin).
 
 ## 🎯 Что защищает, а что нет (честные границы)
 
@@ -47,13 +51,16 @@
 
 ## Требования
 
-- Linux (пути `/opt`, `/etc`, `/usr/local`; на Windows — WSL);
-- `bash`, `realpath`, `sha256sum`, `sed`, `mktemp`;
-- **bun ≥ 1.1** — исполняет ядро/CLI; **python3** — для слияния настроек Claude/Codex;
-- `sudo`/root: пароль вводит человек, агенту нужно его явное согласие;
+- **Linux** (`/opt`, `/etc`, `/usr/local`) или **macOS** (`install.sh`), **Windows 10/11**
+  (`install.ps1`, нативно без WSL);
+- Linux/macOS: `bash` (3.2+), `bun ≥ 1.1`; `python3`/`realpath` не нужны;
+- Windows: PowerShell 5.1+; готовый `agent-guard.exe` (релиз) или `bun` для запуска из исходников;
+- `sudo`/root (Linux/macOS) или администратор (Windows, `-Scope System`); без прав — `-Scope User`;
 - доступ к репозиторию (public, клонируется без авторизации).
 
 ## Установка
+
+### Linux / macOS
 
 ```bash
 git clone https://github.com/IlyaYakko/agent-guard.git
@@ -66,16 +73,42 @@ cd agent-guard
 sudo ./install.sh --harness codex --policy policy.example.json
 ```
 
-Явный `--harness` надёжнее `auto`:
-- свежий **Codex** — `--harness codex` (каталог `~/.codex` может ещё не существовать, пока Codex не запускали);
-- **Claude Code** — `--harness claude`;
-- **OpenCode** — `--harness opencode --project DIR` (нужен `DIR/.opencode`);
-- `--harness auto` — opencode, если в текущем каталоге есть `.opencode`; claude, если
-  есть `~/.claude` или бинарь `claude`; codex, если есть `~/.codex` или бинарь `codex`;
-- `--harness none` — только root-owned ядро/CLI/политика, без адаптеров;
-- `--harness all` — opencode (если есть `.opencode`) + claude + codex.
+### Windows (нативно, без WSL)
 
-Установщик:
+```powershell
+git clone https://github.com/IlyaYakko/agent-guard.git
+cd agent-guard
+
+# план (ничего не меняет):
+.\install.ps1 -DryRun -Harness codex -Policy policy.windows.example.json
+
+# установка (PowerShell от администратора — Scope System; иначе Scope User):
+.\install.ps1 -Harness codex -Policy policy.windows.example.json
+```
+
+- по умолчанию `Scope System`: ядро/политика в `C:\ProgramData\agent-guard` с ACL
+  Administrators/SYSTEM (Users — только чтение), обёртка `bin\agent-guard.cmd`;
+  без прав администратора — `-Scope User` (`%LOCALAPPDATA%\agent-guard`);
+- `install.ps1` берёт `dist\agent-guard-windows-x64.exe`, иначе скачивает бинарник из
+  GitHub Releases (`latest/download/agent-guard-windows-x64.exe`), иначе `bun` + `src`;
+- хуки пишутся в `%USERPROFILE%\.codex\hooks.json`, `%USERPROFILE%\.claude\settings.json` и т.д.;
+  для Cursor — в `.cursor\hooks.json` проекта, если есть `.cursor`.
+
+Явный `--harness` / `-Harness` надёжнее `auto`:
+- свежий **Codex** — `codex` (каталог `~/.codex` может ещё не существовать, пока Codex не запускали);
+- **Claude Code** — `claude`;
+- **GitHub Copilot CLI** — `copilot` (`~/.copilot/hooks/agent-guard.json`);
+- **Cursor** — `cursor` (`.cursor/hooks.json` проекта или `~/.cursor/hooks.json`);
+- **Gemini CLI** — `gemini` (`~/.gemini/settings.json`);
+- **OpenCode** — `opencode --project DIR` (нужен `DIR/.opencode`);
+- `auto` — ставит адаптеры для найденных harness (по каталогам `~/.claude`, `~/.codex`,
+  `~/.copilot`, `~/.cursor`/`.cursor`, `~/.gemini`, `.opencode` или бинарям в PATH);
+- `none` — только ядро/CLI/политика, без адаптеров;
+- `all` — все адаптеры (opencode — если есть `.opencode`).
+- В Windows-политике правила под PowerShell/cmd: `Remove-Item -Recurse`, `format`, `diskpart`,
+  `bcdedit`, `Set-MpPreference -Disable*`, `Restart-Computer -Force`, SAM/реестр и т.п.
+
+Установщик (Linux/macOS; на Windows — аналогично в `C:\ProgramData\agent-guard`):
 1. кладёт ядро в `/opt/agent-guard` (root:root, только чтение агентом);
 2. ставит политику `/etc/agent-guard/policy.json` и манифест целостности
    `/etc/agent-guard/manifest.sha256` (root:root); перед установкой политика
@@ -94,9 +127,9 @@ sudo ./install.sh --harness codex --policy policy.example.json
 
 1. **Без явного «да» человека ничего не ставить и не менять.** Сначала план — потом действие.
    Пароль `sudo` вводит человек; если у агента нет root-доступа, он просит человека выполнить команду.
-2. Проверить предпосылки: ОС, `bun`, `python3`, `git`, наличие harness (`codex --version`,
-   `claude --version`), существующие конфиги, права `sudo`. Чего-то нет — сказать человеку,
-   что нужно поставить (и спросить разрешение), а не обходить.
+2. Проверить предпосылки: ОС, `bun` (Linux/macOS; на Windows — `agent-guard.exe` или bun), `git`,
+   наличие harness (`codex --version`, `claude --version`, ...), существующие конфиги, права `sudo`/администратора.
+   Чего-то нет — сказать человеку, что нужно поставить (и спросить разрешение), а не обходить.
 3. Клонировать репозиторий во временный каталог, прочитать README и `install.sh`, выбрать
    политику: `policy.example.json` — пример для homeserver AutoDeploy, поэтому скопировать
    в свою (например `my-policy.json`) и поправить `allowCommands`, `secretDirs`,
@@ -300,19 +333,21 @@ Guard — сетка на уровне вызовов инструментов. 
 
 | Команда | Действие |
 |---|---|
-| `agent-guard hook claude\|codex\|opencode` | PreToolUse-хук: JSON со stdin → deny/allow |
+| `agent-guard hook claude\|codex\|copilot\|cursor\|gemini\|opencode` | PreToolUse/BeforeTool-хук: JSON со stdin → deny/allow в формате harness |
+| `agent-guard merge-hooks <harness> <file> --bin <path> [--dry-run]` | безопасно влить хук в JSON-конфиг harness (сохраняя чужие ключи/хуки) |
 | `agent-guard ack [--session ID] <token> "<why>"` | записать одноразовое подтверждение |
 | `agent-guard verify` | проверить манифест целостности |
 | `agent-guard status` | пути, режим, счётчики правил, состояние ack |
 | `agent-guard validate [file]` | проверить синтаксис политики |
-| `agent-guard selftest` | встроенные тесты ядра + ack + integrity/policy |
-| `agent-guard policy-set <file>` | (sudo) сменить политику после подтверждения |
+| `agent-guard selftest` | встроенные тесты ядра (Linux + Windows-правила) + ack + integrity/policy |
+| `agent-guard policy-set <file>` | (sudo/администратор) сменить политику после подтверждения |
 
 Переменные окружения (при прямом запуске `bun src/cli.ts`; установленная обёртка
-фиксирует первые три): `AGENT_GUARD_HOME` (`/opt/agent-guard`), `AGENT_GUARD_CONFIG`
-(`/etc/agent-guard/policy.json`), `AGENT_GUARD_MANIFEST`
-(`/etc/agent-guard/manifest.sha256`; `none` — отключить для разработки),
-`AGENT_GUARD_STATE` (`~/.local/state/agent-guard`), `AGENT_GUARD_AUDIT`,
+фиксирует первые три): `AGENT_GUARD_HOME` (`/opt/agent-guard`; Windows —
+`C:\ProgramData\agent-guard`), `AGENT_GUARD_CONFIG` (`/etc/agent-guard/policy.json`;
+Windows — `policy.json` рядом), `AGENT_GUARD_MANIFEST` (рядом с политикой; `none` —
+отключить для разработки), `AGENT_GUARD_STATE` (`~/.local/state/agent-guard`;
+Windows — `%LOCALAPPDATA%\agent-guard`), `AGENT_GUARD_AUDIT`,
 `AGENT_GUARD_CONFIRM_CONF`, `AGENT_GUARD_CONFIRM_CMD`.
 
 ## Разработка и тесты
@@ -320,34 +355,43 @@ Guard — сетка на уровне вызовов инструментов. 
 ```bash
 bun src/cli.ts selftest
 bun src/cli.ts validate policy.example.json
-bun tests/e2e.ts                 # hook/ack/integrity/secretDirs во временном state
-python3 tests/install-scenarios.py  # install.sh: свежий Codex, богатый Claude, dry-run, битый JSON, symlink
+bun src/cli.ts validate policy.windows.example.json
+bun tests/e2e.ts                    # hook/ack/integrity/secretDirs + адаптеры copilot/cursor/gemini
+python3 tests/install-scenarios.py  # install.sh: codex/claude/copilot/cursor/gemini, dry-run, битый JSON, symlink
 ```
 
-Структура: `src/core.ts` — разбор shell-команд/путей и компиляция политики;
-`src/runtime.ts` — оценка вызовов, ack, журналы, целостность; `src/cli.ts` — CLI и
-хук-режим; `adapters/` — шаблон OpenCode-адаптера; `scripts/` — пример канала
-подтверждения; `install.sh` — root-установка и манифест; `rules/recommended.md` —
-рекомендуемые правила поведения для установки (предложить владельцу); `tests/` — проверки.
+Структура: `src/core.ts` — разбор shell/PowerShell/cmd-команд и путей, компиляция политики;
+`src/runtime.ts` — оценка вызовов, нормализация payload разных harness, ack, журналы,
+целостность; `src/cli.ts` — CLI и хук-режим; `src/merge.ts` — безопасное слияние JSON-конфигов
+5 harness; `adapters/` — шаблон OpenCode-адаптера; `scripts/` — пример канала подтверждения;
+`install.sh` (Linux/macOS) и `install.ps1` (нативный Windows) — установка и манифест;
+`policy.example.json` (Linux/Unix) и `policy.windows.example.json` (PowerShell/cmd);
+`rules/recommended.md` — рекомендуемые правила поведения; `tests/` — проверки.
 
-## Статус MVP (19.12.2026)
+Release-сборка бинарников (`agent-guard-linux-x64`, `linux-arm64`, `darwin-x64`,
+`darwin-arm64`, `windows-x64.exe`) — `.github/workflows/release.yml` (по тегу `v*`).
 
-- Границы и слой подмены секретов `<SECRET:KEY>` описаны в README (guard — от
-  случайных/непреднамеренных действий; подмена на границе модели — отдельный
-  слой-компаньон); добавлен набор рекомендуемых правил `rules/recommended.md`
-  (секреты отдельно/в файл не чат, файл-заготовка, подтверждения, слияние настроек,
-  сеть, недоверенный контент, private-first, честный отчёт).
-- Проверено e2e (26 проверок): hook/ack/целостность/fail-closed/`secretDirs`; сценарные
-  тесты `install.sh`: свежий Codex (`auto` по бинарю), существующий Claude с чужими
-  хуками/правилами/старым agent-guard, идемпотентность, бэкапы, symlink, битый JSON.
-- Форматы хуков сверены с документацией Claude Code и схемами/кодом Codex (`PreToolUse`;
-  `hooks.json` в папке конфигурации Codex); живой прогон внутри Claude Code и Codex CLI
-  не выполнялся. OpenCode-адаптер собирается Bun и повторяет API `.opencode/plugins/guard.ts`.
-- Установлен на homeserver (root-owned `/opt/agent-guard`, `/etc/agent-guard`,
-  `/usr/local/bin/agent-guard`); живой OpenCode пока на прототипе `.opencode/plugins/guard.ts`.
-- `secret-veil` (значения → `<SECRET:KEY>` на границе модели) в этот репозиторий пока
-  не входит: в контуре homeserver работает `.opencode/plugins/secret-veil.ts`; для
-  пользователей продукта это отдельная установка/слой-компаньон.
+## Статус v0.2.0 (20.12.2026)
+
+- `v0.1.0` помечен как **Linux only** (тег/release `v0.1.0-linux-only`).
+- Кроссплатформенность: `install.sh` работает на Linux и macOS (bash 3.2+, без `python3`
+  и GNU `realpath`); добавлен нативный `install.ps1` (PowerShell 5.1+, ACL через SIDs,
+  `%USERPROFILE%\.codex\hooks.json` и др., без WSL) и `policy.windows.example.json`.
+- Ядро: платформенные пути (`guardPaths` для Windows), разбор PowerShell/cmd-обёрток,
+  Windows-правила и пути секретов с `\`, `C:/...`; selftest расширен Windows-проверками.
+- Адаптеры топ-5: Claude Code, OpenAI Codex, GitHub Copilot CLI (`preToolUse`,
+  camelCase/PascalCase payload), Cursor (`preToolUse`, `conversation_id`, `permission`/`agent_message`),
+  Gemini CLI (`BeforeTool`, `decision`/`reason`), OpenCode; auto-detect и безопасное слияние
+  JSON через `src/merge.ts` (сохраняет чужие ключи/хуки, бэкапы, symlink, fail-closed).
+- Тесты на Linux зелёные: `selftest`, `e2e` (включая новые адаптеры), сценарии `install.sh`
+  (codex/claude/copilot/cursor/gemini, dry-run, битый JSON, symlink); release-workflow
+  собирает self-contained бинарники (`bun build --compile`) под Linux/macOS/Windows.
+- **Ещё не проверено:** живой прогон установщика и хуков на Windows/macOS (следующий шаг),
+  а также реальные harness Copilot CLI/Cursor/Gemini (форматы сверены с документацией
+  20.12.2026; у Cursor сайт отдавал 403 — схема из кэша/вторичных источников).
+- Прежние заметки v0.1.0: установлен на homeserver (root-owned `/opt/agent-guard`,
+  `/etc/agent-guard`, `/usr/local/bin/agent-guard`); живой OpenCode пока на прототипе
+  `.opencode/plugins/guard.ts`; живой прогон в Claude Code/Codex не выполнялся.
 
 ## Лицензия
 

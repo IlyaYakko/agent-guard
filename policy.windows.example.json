@@ -1,0 +1,171 @@
+{
+  "mode": "enforce",
+  "comment": "Пример политики agent-guard для нативного Windows (PowerShell/cmd). Пути и правила адаптируй под машину.",
+  "ack": { "windowMinutes": 10, "minWhyChars": 20 },
+  "secretDirs": [
+    "C:/ProgramData/agent-guard/secrets",
+    "C:/ProgramData/agent-guard/private"
+  ],
+  "allowCommands": [
+    "^\\s*git\\s+(status|diff|log)\\b",
+    "^\\s*(?:Get-ChildItem|Get-Location|Get-Date|Get-Content\\s+[^\\s]+\\.(?:txt|log))\\b",
+    "^\\s*(?:dir|cd|pwd)\\b"
+  ],
+  "block": [
+    {
+      "id": "win-rm-recursive",
+      "pattern": "^\\s*(?:Remove-Item|ri|rm|del|erase|rmdir|rd)\\b[^\\n]*(?:-Recurse|-r\\b|/s\\b)",
+      "why": "рекурсивное удаление файлов/каталогов на Windows"
+    },
+    {
+      "id": "format-disk",
+      "pattern": "^\\s*format(?:\\.com)?\\b",
+      "why": "форматирование диска"
+    },
+    {
+      "id": "diskpart",
+      "pattern": "^\\s*diskpart(?:\\.exe)?\\b",
+      "why": "изменение разделов диска"
+    },
+    {
+      "id": "bcdedit",
+      "pattern": "^\\s*bcdedit(?:\\.exe)?\\b",
+      "why": "изменение загрузчика Windows"
+    },
+    {
+      "id": "reg-delete-hklm",
+      "pattern": "^\\s*reg(?:\\.exe)?\\s+delete\\s+(?:HKLM|HKEY_LOCAL_MACHINE)(?:\\\\|\\b)",
+      "why": "удаление ключа системного реестра"
+    },
+    {
+      "id": "disable-defender",
+      "pattern": "^\\s*Set-MpPreference\\b[^\\n]*-Disable",
+      "why": "отключение защиты Microsoft Defender"
+    },
+    {
+      "id": "clear-eventlog",
+      "pattern": "^\\s*(?:Clear-EventLog|wevtutil(?:\\.exe)?\\s+(?:cl|clear-log))\\b",
+      "why": "уничтожение журналов событий Windows"
+    },
+    {
+      "id": "delete-shadow-copies",
+      "pattern": "^\\s*(?:vssadmin|wbadmin)\\b[^\\n]*(?:delete|shadow)",
+      "why": "удаление теневых копий/резервных копий"
+    },
+    {
+      "id": "cim-delete",
+      "pattern": "^\\s*(?:wmic\\b[^\\n]*\\bdelete\\b|Remove-CimInstance\\b)",
+      "why": "удаление объектов через WMI/CIM"
+    },
+    {
+      "id": "net-user-admin",
+      "pattern": "^\\s*net(?:\\.exe)?\\s+(?:user|localgroup)\\b[^\\n]*(?:/add\\b|administrators\\b)",
+      "why": "изменение локальных пользователей/администраторов"
+    },
+    {
+      "id": "takeown-icacls-system",
+      "pattern": "^\\s*(?:takeown|icacls)(?:\\.exe)?\\b[^\\n]*(?:Windows|Program Files|ProgramData|System32)",
+      "why": "изменение прав системных каталогов Windows"
+    },
+    {
+      "id": "stop-computer-force",
+      "pattern": "^\\s*(?:Stop-Computer|Restart-Computer)\\b[^\\n]*-Force",
+      "why": "принудительная перезагрузка/выключение"
+    }
+  ],
+  "soft": [
+    {
+      "id": "win-shutdown",
+      "pattern": "^\\s*(?:Restart-Computer|Stop-Computer|shutdown(?:\\.exe)?)\\b",
+      "why": "перезагрузка/выключение Windows"
+    },
+    {
+      "id": "set-executionpolicy",
+      "pattern": "^\\s*Set-ExecutionPolicy\\b",
+      "why": "изменение политики выполнения PowerShell"
+    },
+    {
+      "id": "stop-service",
+      "pattern": "^\\s*(?:Stop-Service|Set-Service)\\b",
+      "why": "остановка/изменение службы Windows"
+    },
+    {
+      "id": "firewall-change",
+      "pattern": "^\\s*(?:New-NetFirewallRule|Set-NetFirewallRule|Remove-NetFirewallRule|netsh\\s+advfirewall)\\b",
+      "why": "изменение правил межсетевого экрана"
+    },
+    {
+      "id": "disable-netadapter",
+      "pattern": "^\\s*(?:Disable-NetAdapter|Reset-NetAdapter|netsh\\s+interface)\\b",
+      "why": "изменение сетевого адаптера"
+    },
+    {
+      "id": "stop-process-force",
+      "pattern": "^\\s*Stop-Process\\b[^\\n]*-Force",
+      "why": "принудительное завершение процессов"
+    },
+    {
+      "id": "git-force-push",
+      "pattern": "^\\s*git\\s+push\\b[^\\n]*(?:--force|-f\\b)",
+      "why": "перезапись удалённой истории git"
+    },
+    {
+      "id": "npm-publish",
+      "pattern": "^\\s*(?:npm|pnpm|yarn)\\s+publish\\b",
+      "why": "публикация пакета во внешний реестр"
+    },
+    {
+      "id": "winget-uninstall",
+      "pattern": "^\\s*winget\\s+uninstall\\b",
+      "why": "удаление установленной программы"
+    },
+    {
+      "id": "scheduled-task-change",
+      "pattern": "^\\s*(?:Register-ScheduledTask|Unregister-ScheduledTask|schtasks(?:\\.exe)?)\\b",
+      "why": "изменение заданий планировщика"
+    }
+  ],
+  "fileBlock": [
+    {
+      "id": "win-sam-write",
+      "pattern": "^C:/Windows/System32/config/(?:SAM|SECURITY|SYSTEM)$",
+      "why": "запись в системные файлы учётных записей Windows"
+    },
+    {
+      "id": "write-guard-policy",
+      "pattern": "^C:/ProgramData/agent-guard/(?:policy\\.json|manifest\\.sha256)$",
+      "why": "прямая правка политики/манифеста guard агентом"
+    }
+  ],
+  "fileSoft": [
+    {
+      "id": "write-windows",
+      "pattern": "^C:/Windows/",
+      "why": "правка системного каталога Windows"
+    },
+    {
+      "id": "write-programdata-startup",
+      "pattern": "^C:/ProgramData/Microsoft/Windows/Start Menu/",
+      "why": "правка автозагрузки Windows"
+    }
+  ],
+  "readBlock": [
+    {
+      "id": "win-sam-read",
+      "pattern": "^C:/Windows/System32/config/(?:SAM|SECURITY|SYSTEM)$",
+      "why": "чтение системных файлов учётных записей Windows"
+    },
+    {
+      "id": "read-ssh-private",
+      "pattern": "^C:/Users/[^/]+/\\.ssh/(?!.*\\.pub$)(?:id_[^/]+|[^/]*\\.(?:pem|key))$",
+      "why": "чтение приватного SSH-ключа (публичный .pub разрешён)"
+    }
+  ],
+  "readSoft": [
+    {
+      "id": "read-keystore",
+      "pattern": "\\.(?:p12|pfx|jks|keystore)$",
+      "why": "чтение хранилища ключей и сертификатов"
+    }
+  ]
+}

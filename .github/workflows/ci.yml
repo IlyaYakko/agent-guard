@@ -1,0 +1,76 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.2.19"
+      - name: Self-test and validation
+        run: |
+          bun src/cli.ts selftest
+          bun src/cli.ts validate policy.example.json
+          bun src/cli.ts validate policy.windows.example.json
+      - name: e2e hooks (Claude/Codex/Copilot/Cursor/Gemini) and integrity
+        run: bun tests/e2e.ts
+      - name: install.sh scenarios
+        run: |
+          AGENT_GUARD_TEST_TMP="$RUNNER_TEMP" python3 tests/install-scenarios.py
+      - name: Bash syntax
+        run: bash -n install.sh
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.2.19"
+      - name: Build Windows binary
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          bun build --compile src/cli.ts --target=bun-windows-x64 --outfile dist/agent-guard-windows-x64.exe
+      - name: Windows install smoke (install.ps1, binary, all adapters)
+        shell: pwsh
+        run: |
+          $t = Join-Path $env:RUNNER_TEMP "ag-test"
+          if (Test-Path $t) { Remove-Item -Recurse -Force $t }
+          New-Item -ItemType Directory -Force "$t\proj\.cursor" | Out-Null
+          $common = @("-Scope","User","-HomeDir","$t\opt","-EtcDir","$t\etc","-BinDir","$t\bin",
+                      "-TargetHome","$t\home","-Project","$t\proj","-BinaryPath","dist\agent-guard-windows-x64.exe",
+                      "-Policy","policy.windows.example.json")
+          & .\install.ps1 @common -DryRun -Harness codex
+          if ($LASTEXITCODE -ne 0) { throw "dry-run failed" }
+          & .\install.ps1 @common -Harness all
+          if ($LASTEXITCODE -ne 0) { throw "install failed" }
+          $must = @(
+            "$t\home\.claude\settings.json",
+            "$t\home\.codex\hooks.json",
+            "$t\home\.copilot\hooks\agent-guard.json",
+            "$t\proj\.cursor\hooks.json",
+            "$t\home\.gemini\settings.json",
+            "$t\bin\agent-guard.cmd",
+            "$t\etc\policy.json",
+            "$t\etc\manifest.sha256"
+          )
+          foreach ($f in $must) {
+            if (-not (Test-Path $f)) { throw "missing $f" }
+          }
+          $hook = '{"hook_event_name":"PreToolUse","session_id":"ses_ci","cwd":"C:/work","tool_name":"bash","tool_input":{"command":"Remove-Item -Recurse -Force C:\\\\Windows"}}'
+          $out = $hook | & "$t\bin\agent-guard.cmd" hook codex
+          if ($LASTEXITCODE -ne 0) { throw "hook failed" }
+          $j = $out | ConvertFrom-Json
+          if ($j.hookSpecificOutput.permissionDecision -ne "deny") { throw "expected deny, got $out" }
+          Write-Host "windows smoke OK"

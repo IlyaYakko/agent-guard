@@ -70,16 +70,26 @@ function escapeRegExp(s: string): string {
 }
 
 function cleanDir(dir: string): string {
-  const d = String(dir ?? "").trim().replace(/\/+$/, "")
-  if (!d.startsWith("/") || d.split("/").includes("..")) throw new Error(`нужен абсолютный путь без «..»: ${dir}`)
+  const d = String(dir ?? "").trim().replace(/\\/g, "/").replace(/\/+$/, "")
+  const unixAbs = d.startsWith("/")
+  const winAbs = /^[A-Za-z]:\//.test(d)
+  if ((!unixAbs && !winAbs) || d.split("/").includes("..")) throw new Error(`нужен абсолютный путь без «..»: ${dir}`)
   return d
 }
 
-/** Шаблон пути каталога: допускает лишние «/» и вставки «./» (cat /etc//app/./secrets). */
+/** Шаблон пути каталога: допускает лишние «/» (и «\\» на Windows) и вставки «./» (cat /etc//app/./secrets). */
 function secretDirPattern(dir: string): string {
-  const segs = cleanDir(dir).split("/").filter(Boolean).map(escapeRegExp)
+  const norm = cleanDir(dir)
+  const sep = "[/\\\\]+"
+  if (/^[A-Za-z]:\//.test(norm)) {
+    const drive = norm.slice(0, 1)
+    const segs = norm.slice(3).split("/").filter(Boolean).map(escapeRegExp)
+    if (!segs.length) throw new Error(`пустой каталог секретов: ${dir}`)
+    return escapeRegExp(drive) + ":" + sep + segs.join(sep + "(?:\\.+" + sep + ")*")
+  }
+  const segs = norm.split("/").filter(Boolean).map(escapeRegExp)
   if (!segs.length) throw new Error(`пустой каталог секретов: ${dir}`)
-  return "/+" + segs.join("/+(?:\\./+)*")
+  return sep + segs.join(sep + "(?:\\.+" + sep + ")*")
 }
 
 const RULE_SECRETS_ANYWHERE: Rule = {
@@ -98,6 +108,11 @@ const INNER_PATTERNS: RegExp[] = [
   /^\s*(?:sudo\s+(?:-n\s+)?)?nohup\s+(?:--\s+)?([\s\S]+)$/i,
   /^\s*(?:sudo\s+(?:-n\s+)?)?nice\s+(?:-n\s*\d+\s+)?([\s\S]+)$/i,
   /^\s*(?:sudo\s+(?:-n\s+)?)?timeout\s+(?:-\S+\s+)*\d+[smhd]?\s+([\s\S]+)$/i,
+  // Windows: powershell/pwsh -Command "..." и cmd /c "..." — снимаем оболочку
+  /^\s*(?:&\s*)?(?:.*[\\/])?(?:powershell|pwsh)(?:\.exe)?\b[^\r\n]*?\s+-(?:command|c)\s+(['"])([\s\S]*)\1(?:\s+[\s\S]*)?$/i,
+  /^\s*(?:&\s*)?(?:.*[\\/])?(?:powershell|pwsh)(?:\.exe)?\b[^\r\n]*?\s+-(?:command|c)\s+([\s\S]+)$/i,
+  /^\s*(?:.*[\\/])?cmd(?:\.exe)?\s+\/(?:c|k)\s+(['"])([\s\S]*)\1(?:\s+[\s\S]*)?$/i,
+  /^\s*(?:.*[\\/])?cmd(?:\.exe)?\s+\/(?:c|k)\s+([\s\S]+)$/i,
 ]
 
 /** Разворачивает обёртки до 3 уровней: bash -c 'sh -c "eval ..."' тоже виден. */
@@ -674,22 +689,29 @@ export function normPath(p: string, base: string): string {
   if (s === "~" || s.startsWith("~/")) {
     s = path.join(process.env.HOME || os.homedir(), s.slice(1))
   }
-  if (!s.startsWith("/")) s = path.resolve(base, s)
-  s = path.normalize(s).replace(/\\/g, "/")
-  try {
-    let cur = s
-    const tail: string[] = []
-    while (cur && cur !== path.dirname(cur)) {
-      if (existsSync(cur)) {
-        const rp = realpathSync(cur).replace(/\\/g, "/")
-        s = tail.length ? path.posix.join(rp, ...tail) : rp
-        break
+  const winAbs = /^[A-Za-z]:\//.test(s)
+  if (winAbs) {
+    s = path.win32.normalize(s).replace(/\\/g, "/")
+  } else if (!s.startsWith("/")) {
+    s = path.resolve(base, s)
+  }
+  if (!winAbs) s = path.normalize(s).replace(/\\/g, "/")
+  if (!winAbs || process.platform === "win32") {
+    try {
+      let cur = s
+      const tail: string[] = []
+      while (cur && cur !== path.dirname(cur)) {
+        if (existsSync(cur)) {
+          const rp = realpathSync(cur).replace(/\\/g, "/")
+          s = tail.length ? path.posix.join(rp, ...tail) : rp
+          break
+        }
+        tail.unshift(path.basename(cur))
+        cur = path.dirname(cur)
       }
-      tail.unshift(path.basename(cur))
-      cur = path.dirname(cur)
+    } catch {
+      /* путь не существует/недоступен — проверяем нормализованный вид */
     }
-  } catch {
-    /* путь не существует/недоступен — проверяем нормализованный вид */
   }
   return s.replace(/\\/g, "/")
 }

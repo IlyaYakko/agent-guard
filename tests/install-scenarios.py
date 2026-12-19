@@ -188,6 +188,66 @@ try:
               j.get("permissions") == {"allow": ["Bash(ls:*)"]} and "PreToolUse" in j.get("hooks", {}), json.dumps(j)[:300])
         baks = [x for x in os.listdir(f"{home}/.claude") if ".bak-" in x]
         check("symlink backup in .claude", len(baks) == 1 and open(f"{home}/.claude/{baks[0]}").read() == orig_sym, str(baks))
+    # ---------- 6. Новые harness: Copilot CLI, Cursor, Gemini CLI ----------
+    t = f"{BASE}/new_harnesses"
+    home = f"{t}/user"
+    proj = f"{t}/proj"
+    os.makedirs(f"{home}/.gemini")
+    os.makedirs(f"{proj}/.cursor")
+    open(f"{home}/.gemini/settings.json", "w").write('{"theme": "dark"}\n')
+    env = dict(BASE_ENV)
+
+    rc, out = run(["--dry-run", "--home", f"{t}/opt", "--etc", f"{t}/etc", "--bin", f"{t}/bin",
+                   "--harness", "copilot", "--target-home", home], env)
+    check("dry-run copilot ok, nothing written", rc == 0 and "[dry-run]" in out and not os.path.exists(f"{home}/.copilot"), out)
+
+    rc, out = run(common(t) + ["--harness", "copilot", "--target-home", home], env)
+    cop = f"{home}/.copilot/hooks/agent-guard.json"
+    check("copilot install ok", rc == 0 and os.path.exists(cop), out)
+    if os.path.exists(cop):
+        j = json.load(open(cop))
+        pre = j.get("hooks", {}).get("preToolUse", [])
+        check("copilot config schema", j.get("version") == 1 and any(
+            h.get("bash") == f"{t}/bin/agent-guard hook copilot" for h in pre
+        ), json.dumps(j))
+        raw = open(cop).read()
+        rc2, out2 = run(common(t) + ["--harness", "copilot", "--target-home", home], env)
+        check("copilot rerun idempotent", rc2 == 0 and open(cop).read() == raw and "уже настроено" in out2, out2)
+
+    rc, out = run(common(t) + ["--harness", "cursor", "--target-home", home, "--project", proj], env)
+    cur = f"{proj}/.cursor/hooks.json"
+    check("cursor project install ok", rc == 0 and os.path.exists(cur), out)
+    if os.path.exists(cur):
+        j = json.load(open(cur))
+        pre = j.get("hooks", {}).get("preToolUse", [])
+        check("cursor config schema", j.get("version") == 1 and any(
+            h.get("command") == f"{t}/bin/agent-guard hook cursor" and h.get("failClosed") is True for h in pre
+        ), json.dumps(j))
+        raw = open(cur).read()
+        rc2, out2 = run(common(t) + ["--harness", "cursor", "--target-home", home, "--project", proj], env)
+        check("cursor rerun idempotent", rc2 == 0 and open(cur).read() == raw and "уже настроено" in out2, out2)
+
+    rc, out = run(common(t) + ["--harness", "gemini", "--target-home", home], env)
+    gem = f"{home}/.gemini/settings.json"
+    check("gemini install ok", rc == 0 and os.path.exists(gem), out)
+    if os.path.exists(gem):
+        j = json.load(open(gem))
+        bt = j.get("hooks", {}).get("BeforeTool", [])
+        check("gemini preserves other settings", j.get("theme") == "dark", json.dumps(j))
+        check("gemini config schema", any(
+            any(h.get("name") == "agent-guard" and h.get("command") == f"{t}/bin/agent-guard hook gemini"
+                for h in g.get("hooks", [])) for g in bt
+        ), json.dumps(j))
+        raw = open(gem).read()
+        rc2, out2 = run(common(t) + ["--harness", "gemini", "--target-home", home], env)
+        check("gemini rerun idempotent", rc2 == 0 and open(gem).read() == raw and "уже настроено" in out2, out2)
+
+    # Симметричный invalid JSON для нового harness (copilot) — файл не трогаем
+    os.makedirs(f"{home}/.copilot/hooks", exist_ok=True)
+    badp = f"{home}/.copilot/hooks/agent-guard.json"
+    open(badp, "w").write("{broken")
+    rc, out = run(common(t) + ["--harness", "copilot", "--target-home", home], env)
+    check("bad copilot json aborts unchanged", rc != 0 and open(badp).read() == "{broken", out)
 finally:
     shutil.rmtree(BASE, ignore_errors=True)
 

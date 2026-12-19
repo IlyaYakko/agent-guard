@@ -37,12 +37,20 @@ export type Outcome = {
 const DEFAULT_POLICY = { mode: "enforce" as const }
 
 export function guardPaths(env: NodeJS.ProcessEnv = process.env): GuardPaths {
-  const home = env.AGENT_GUARD_HOME || "/opt/agent-guard"
+  const isWin = process.platform === "win32"
+  const programData = env.ProgramData || env.PROGRAMDATA || "C:\\ProgramData"
+  const localAppData = env.LOCALAPPDATA || env.LocalAppData
+    || path.win32.join(env.USERPROFILE || os.homedir(), "AppData", "Local")
+  const home = env.AGENT_GUARD_HOME || (isWin ? path.win32.join(programData, "agent-guard") : "/opt/agent-guard")
+  const systemDir = isWin ? path.win32.join(programData, "agent-guard") : "/etc/agent-guard"
   const config = env.AGENT_GUARD_CONFIG
-    || (existsSync("/etc/agent-guard/policy.json") ? "/etc/agent-guard/policy.json" : path.join(home, "policy.json"))
+    || (existsSync(path.join(systemDir, "policy.json")) ? path.join(systemDir, "policy.json") : path.join(home, "policy.json"))
   const manifest = env.AGENT_GUARD_MANIFEST
-    || (existsSync("/etc/agent-guard/manifest.sha256") ? "/etc/agent-guard/manifest.sha256" : path.join(path.dirname(config), "manifest.sha256"))
-  const state = env.AGENT_GUARD_STATE || path.join(env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state"), "agent-guard")
+    || (existsSync(path.join(systemDir, "manifest.sha256")) ? path.join(systemDir, "manifest.sha256") : path.join(path.dirname(config), "manifest.sha256"))
+  const state = env.AGENT_GUARD_STATE
+    || (isWin
+      ? path.win32.join(localAppData, "agent-guard")
+      : path.join(env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state"), "agent-guard"))
   const logs = path.join(state, "logs")
   return { home, config, manifest, state, logs, acks: path.join(state, "acks"), audit: env.AGENT_GUARD_AUDIT || path.join(state, "audit.log") }
 }
@@ -295,9 +303,19 @@ export function evaluateRead(p: GuardPaths, file: string, opts: { tool: string; 
   return { decision: "deny", level: v.level, rule: v.rule?.id, message, path: v.path }
 }
 
-export const BASH_TOOLS = ["bash", "shell", "sh", "powershell", "shell_command", "exec_command", "run_command", "terminal", "cmd"]
-export const FILE_TOOLS = ["edit", "write", "patch", "multiedit", "apply_patch", "applypatch", "write_file", "edit_file", "notebookedit", "create_file"]
-export const READ_TOOLS = ["read", "read-doc", "read_doc", "grep", "read-image", "read_image", "read_file", "view_file", "view"]
+export const BASH_TOOLS = [
+  "bash", "shell", "sh", "powershell", "cmd", "pwsh", "shell_command", "exec_command",
+  "run_command", "run_terminal_cmd", "run_shell_command", "terminal", "terminal_command",
+  "execute_command", "shellcommand",
+]
+export const FILE_TOOLS = [
+  "edit", "write", "patch", "multiedit", "apply_patch", "applypatch", "write_file",
+  "edit_file", "notebookedit", "create_file", "replace", "replace_in_file", "write_to_file",
+]
+export const READ_TOOLS = [
+  "read", "read-doc", "read_doc", "grep", "read-image", "read_image", "read_file",
+  "view_file", "view", "read_many_files",
+]
 
 export function classifyTool(toolName: string): "bash" | "file" | "read" | "unknown" {
   const t = String(toolName || "").toLowerCase()
@@ -308,6 +326,21 @@ export function classifyTool(toolName: string): "bash" | "file" | "read" | "unkn
   if (/(write|edit|create|replace)/.test(t) && !/(read|view)/.test(t)) return "file"
   if (/(read|view|grep|glob)/.test(t)) return "read"
   return "unknown"
+}
+
+/** Приводит payload разных harness к единой форме (claude/codex/copilot/cursor/gemini). */
+export function normalizeToolPayload(payload: any, harness: string): any {
+  const p = payload && typeof payload === "object" ? payload : {}
+  const tool = asString(p.tool_name) ?? asString(p.toolName) ?? asString(p.tool) ?? ""
+  let input: any = p.tool_input ?? p.toolInput ?? p.tool_args ?? p.toolArgs ?? p.input
+  if (input === undefined) input = p.command !== undefined ? p : {}
+  const session = asString(p.session_id) ?? asString(p.sessionId) ?? asString(p.conversation_id)
+    ?? asString(p.conversationId) ?? "default"
+  const cwd = asString(p.cwd) ?? asString(p.working_directory) ?? asString(p.workspace_cwd)
+    ?? (Array.isArray(p.workspace_roots) && p.workspace_roots.length ? String(p.workspace_roots[0]) : undefined)
+  let toolName = tool
+  if (!toolName && (harness === "cursor" || p.command !== undefined)) toolName = "shell"
+  return { ...p, tool_name: toolName, tool_input: input, session_id: session, cwd }
 }
 
 export function patchTargets(input: any): string[] {
@@ -327,7 +360,8 @@ export function patchTargets(input: any): string[] {
  * Универсальная оценка вызова инструмента Claude Code / Codex (и похожих harness):
  * вход — объект PreToolUse, выход — Outcome (deny с текстом или allow).
  */
-export function evaluateToolPayload(p: GuardPaths, harness: string, payload: any, env: NodeJS.ProcessEnv = process.env): Outcome {
+export function evaluateToolPayload(p: GuardPaths, harness: string, rawPayload: any, env: NodeJS.ProcessEnv = process.env): Outcome {
+  const payload = normalizeToolPayload(rawPayload, harness)
   const tool = asString(payload?.tool_name) ?? asString(payload?.tool) ?? ""
   const input = payload?.tool_input ?? payload?.input ?? payload ?? {}
   const session = asString(payload?.session_id) ?? asString(env.CLAUDE_SESSION_ID) ?? asString(env.OPENCODE_SESSION_ID) ?? "default"

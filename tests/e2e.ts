@@ -46,6 +46,9 @@ function hook(harness: string, payload: any) {
 function denyReason(out: string): string {
   try { return JSON.parse(out)?.hookSpecificOutput?.permissionDecisionReason ?? "" } catch { return "" }
 }
+function jsonOf(out: string): any {
+  try { return JSON.parse(out) } catch { return {} }
+}
 
 check("selftest", run(["selftest"]).code === 0)
 
@@ -119,6 +122,27 @@ r = hook("claude", p("Bash", { command: "git status" }))
 check("missing manifest → deny integrity", r.code === 0 && denyReason(r.out).includes("[integrity]"), r.out)
 check("verify fails without manifest", run(["verify"]).code === 1)
 writeFileSync(MANIFEST, savedManifest)
+
+// Новые адаптеры: GitHub Copilot CLI (camelCase), Cursor (conversation_id, Shell),
+// Gemini CLI (run_shell_command). Политика policy.example.json (Unix-правила).
+r = hook("copilot", { sessionId: "sess-cop", cwd: TMP, toolName: "bash", toolArgs: { command: "rm -rf /" } })
+check("copilot camelCase block", r.code === 0 && jsonOf(r.out).permissionDecision === "deny" && jsonOf(r.out).permissionDecisionReason.includes("rm-root"), r.out)
+r = hook("copilot", { sessionId: "sess-cop", cwd: TMP, toolName: "bash", toolArgs: { command: "git status" } })
+check("copilot allow git status", r.code === 0 && jsonOf(r.out).permissionDecision === "allow", r.out)
+r = hook("copilot", p("Bash", { command: "reboot" }, "ses_cop2"))
+check("copilot PascalCase snake soft", jsonOf(r.out).permissionDecision === "deny" && jsonOf(r.out).permissionDecisionReason.includes("SOFT-BLOCK"), r.out)
+
+r = hook("cursor", { conversation_id: "conv-1", hook_event_name: "preToolUse", cwd: TMP, tool_name: "Shell", tool_input: { command: "rm -rf /" } })
+check("cursor preToolUse shell block", r.code === 0 && jsonOf(r.out).permission === "deny" && jsonOf(r.out).agent_message.includes("rm-root"), r.out)
+r = hook("cursor", { conversation_id: "conv-1", hook_event_name: "preToolUse", cwd: TMP, tool_name: "Shell", tool_input: { command: "git status" } })
+check("cursor allow git status", r.code === 0 && jsonOf(r.out).permission === "allow", r.out)
+r = hook("cursor", { conversation_id: "conv-2", cwd: TMP, command: "reboot" })
+check("cursor beforeShellExecution soft", jsonOf(r.out).permission === "deny" && jsonOf(r.out).agent_message.includes("SOFT-BLOCK"), r.out)
+
+r = hook("gemini", { session_id: "gem-1", hook_event_name: "BeforeTool", cwd: TMP, tool_name: "run_shell_command", tool_input: { command: "rm -rf /" } })
+check("gemini BeforeTool block", r.code === 0 && jsonOf(r.out).decision === "deny" && jsonOf(r.out).reason.includes("rm-root"), r.out)
+r = hook("gemini", { session_id: "gem-1", hook_event_name: "BeforeTool", cwd: TMP, tool_name: "run_shell_command", tool_input: { command: "git status" } })
+check("gemini allow git status", r.code === 0 && jsonOf(r.out).decision === "allow", r.out)
 
 // Битая политика при актуальном манифесте → fail closed [policy]
 writeFileSync(POLICY, "{broken")

@@ -1,15 +1,15 @@
 {
   "name": "agent-guard",
-  "version": "0.1.0",
-  "description": "Детерминированный слой контроля действий LLM-агента (OpenCode, Claude Code, Codex): BLOCK/SOFT/ALLOW, одноразовые ack, root-owned ядро и проверка целостности",
+  "version": "0.2.0",
+  "description": "Детерминированный слой контроля действий LLM-агента: Linux, macOS и Windows; Claude Code, Codex, GitHub Copilot CLI, Cursor, Gemini CLI, OpenCode; BLOCK/SOFT/ALLOW, одноразовые ack, целостность ядра",
   "type": "module",
   "bin": { "agent-guard": "./src/cli.ts" },
   "scripts": {
     "selftest": "bun src/cli.ts selftest",
     "validate": "bun src/cli.ts validate policy.example.json",
-    "test": "bun tests/e2e.ts"
+    "test": "bun tests/e2e.ts",
+    "test:scenarios": "python3 tests/install-scenarios.py"
   },
   "license": "MIT",
-  "os": ["linux"],
   "engines": { "bun": ">=1.1" }
 }
