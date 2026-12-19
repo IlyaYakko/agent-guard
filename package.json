@@ -10,5 +10,6 @@
     "test": "bun tests/e2e.ts"
   },
   "license": "MIT",
+  "os": ["linux"],
   "engines": { "bun": ">=1.1" }
 }
