@@ -10,6 +10,11 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BASE_PARENT = os.environ.get("AGENT_GUARD_TEST_TMP") or tempfile.gettempdir()
 BASE = tempfile.mkdtemp(prefix="agent-guard-scen-", dir=BASE_PARENT)
+# Все прогоны install.sh идут из пустого временного каталога: иначе при запуске теста
+# из корня проекта `--harness auto` видит живой `.opencode/` и пишет туда плагин
+# (инцидент 19.12.2026: тест оставил .opencode/plugins/agent-guard.ts с путём в удалённый scratch).
+WORKDIR = os.path.join(BASE, "cwd")
+os.makedirs(WORKDIR, exist_ok=True)
 BASE_ENV = os.environ.copy()
 fail = 0
 
@@ -25,7 +30,8 @@ def check(name, cond, info=""):
 
 def run(args, env=None):
     e = env or BASE_ENV
-    r = subprocess.run(["bash", ROOT + "/install.sh", *args], text=True, capture_output=True, env=e)
+    r = subprocess.run(["bash", ROOT + "/install.sh", *args], text=True, capture_output=True,
+                       env=e, cwd=WORKDIR)
     return r.returncode, r.stdout + r.stderr
 
 
