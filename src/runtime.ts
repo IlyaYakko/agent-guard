@@ -1,0 +1,325 @@
+/**
+ * agent-guard runtime: окружение, проверка целостности, загрузка политики,
+ * оценка вызовов, подтверждения и журналы. Без зависимостей от harness —
+ * используется адаптерами OpenCode / Claude Code / Codex и CLI.
+ */
+import { createHash } from "crypto"
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "fs"
+import os from "os"
+import path from "path"
+import {
+  appendJson, ackToken, asString, compilePolicy, ensureDir, inspectCmd, inspectFile, inspectRead,
+  nowIso, pickCommand, pickFilePath, stripAck, type CompiledPolicy, type Policy, type Rule, type Verdict,
+} from "./core"
+export { asString, pickCommand, pickFilePath } from "./core"
+
+export type GuardPaths = {
+  home: string
+  config: string
+  manifest: string
+  state: string
+  logs: string
+  acks: string
+  audit: string
+}
+
+export type Outcome = {
+  decision: "allow" | "deny"
+  level: "allow" | "soft" | "block" | "error"
+  rule?: string
+  message?: string
+  token?: string
+  why?: string
+  path?: string
+  cmd?: string
+}
+
+const DEFAULT_POLICY = { mode: "enforce" as const }
+
+export function guardPaths(env: NodeJS.ProcessEnv = process.env): GuardPaths {
+  const home = env.AGENT_GUARD_HOME || "/opt/agent-guard"
+  const config = env.AGENT_GUARD_CONFIG
+    || (existsSync("/etc/agent-guard/policy.json") ? "/etc/agent-guard/policy.json" : path.join(home, "policy.json"))
+  const manifest = env.AGENT_GUARD_MANIFEST
+    || (existsSync("/etc/agent-guard/manifest.sha256") ? "/etc/agent-guard/manifest.sha256" : path.join(path.dirname(config), "manifest.sha256"))
+  const state = env.AGENT_GUARD_STATE || path.join(env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state"), "agent-guard")
+  const logs = path.join(state, "logs")
+  return { home, config, manifest, state, logs, acks: path.join(state, "acks"), audit: env.AGENT_GUARD_AUDIT || path.join(state, "audit.log") }
+}
+
+export function sha256File(file: string): string {
+  return createHash("sha256").update(readFileSync(file)).digest("hex")
+}
+
+/** Проверка целостности по root-манифесту: строки "<sha256>  <путь>". */
+export function verifyIntegrity(p: GuardPaths): { ok: boolean; errors: string[] } {
+  if (!existsSync(p.manifest)) return { ok: true, errors: [] }
+  const errors: string[] = []
+  const lines = readFileSync(p.manifest, "utf-8").split(/\r?\n/)
+  for (const raw of lines) {
+    const line = raw.trim()
+    if (!line || line.startsWith("#")) continue
+    const m = line.match(/^([a-f0-9]{64})\s+\*?(.+)$/i)
+    if (!m) { errors.push(`bad manifest line: ${line.slice(0, 120)}`); continue }
+    const [, want, file] = m
+    if (!existsSync(file)) { errors.push(`missing ${file}`); continue }
+    let got = ""
+    try { got = sha256File(file) } catch (e: any) { errors.push(`unreadable ${file}: ${e?.message ?? e}`); continue }
+    if (got.toLowerCase() !== want.toLowerCase()) errors.push(`modified ${file}`)
+  }
+  return { ok: errors.length === 0, errors }
+}
+
+export function loadCompiledPolicy(p: GuardPaths): { policy: CompiledPolicy; raw: Policy; errors: string[] } {
+  const errors: string[] = []
+  let raw: Policy = { ...DEFAULT_POLICY }
+  if (existsSync(p.config)) {
+    try {
+      raw = JSON.parse(readFileSync(p.config, "utf-8"))
+    } catch (e: any) {
+      errors.push(`policy load failed: ${e?.message ?? e}`)
+      raw = { mode: "enforce" }
+    }
+  } else {
+    errors.push(`policy not found: ${p.config}`)
+  }
+  return { policy: compilePolicy(raw), raw, errors }
+}
+
+function safeSession(id: string): string {
+  const s = String(id || "").trim()
+  if (/^ses_[A-Za-z0-9]+$/.test(s)) return s
+  return s ? s.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 80) : "default"
+}
+
+export function ackFile(p: GuardPaths, session: string, token: string): string {
+  return path.join(p.acks, safeSession(session), `${token}.json`)
+}
+
+export function ackCfg(policy: CompiledPolicy) {
+  const a = policy.raw.ack
+  return {
+    enabled: a?.enabled !== false,
+    windowMinutes: a?.windowMinutes ?? 10,
+    minWhyChars: a?.minWhyChars ?? 20,
+  }
+}
+
+export function writeAck(p: GuardPaths, session: string, token: string, why: string): { ok: boolean; message: string } {
+  if (!/^[a-f0-9]{6,16}$/i.test(token)) return { ok: false, message: "token должен быть 6–16 hex-символов" }
+  const { policy } = loadCompiledPolicy(p)
+  const c = ackCfg(policy)
+  if (why.trim().length < c.minWhyChars) return { ok: false, message: `объяснение короче ${c.minWhyChars} символов — это не подтверждение, а отписка` }
+  const dir = path.join(p.acks, safeSession(session))
+  ensureDir(dir)
+  try { mkdirSync(dir, { recursive: true, mode: 0o700 }) } catch { /* ignore */ }
+  const file = ackFile(p, session, token)
+  const tmp = file + ".tmp"
+  writeFileSync(tmp, JSON.stringify({ token: token.toLowerCase(), why, ts: Date.now(), used: false }))
+  renameSync(tmp, file)
+  try { chmodSync(file, 0o600) } catch { /* ignore */ }
+  return { ok: true, message: `ack записан: ${token} (сессия ${safeSession(session)}; действует 15 минут, одноразовый)` }
+}
+
+export function tryAck(p: GuardPaths, policy: CompiledPolicy, cmd: string, session: string, tool: string, rule?: string) {
+  const c = ackCfg(policy)
+  if (!c.enabled) return { ok: true, why: "ack disabled" } as const
+  const window = Math.floor(Date.now() / (c.windowMinutes * 60000))
+  const good = [window, window - 1].map((w) => ackToken(cmd, w))
+  let st: any = null
+  let usedFile = ""
+  for (const tok of good) {
+    const f = ackFile(p, session, tok)
+    try { st = JSON.parse(readFileSync(f, "utf-8")); usedFile = f; break } catch { /* соседнее окно */ }
+  }
+  if (!st) return { ok: false, reason: "no-ack" } as const
+  if (st.used) return { ok: false, reason: "used" } as const
+  if (Date.now() - Number(st.ts ?? 0) > 15 * 60000) return { ok: false, reason: "expired" } as const
+  const why = String(st.why ?? "").trim()
+  if (why.length < c.minWhyChars) return { ok: false, reason: "short-why" } as const
+  if (!good.includes(String(st.token ?? "").toLowerCase())) return { ok: false, reason: "bad-token" } as const
+  try { writeFileSync(usedFile, JSON.stringify({ ...st, used: true, usedAt: Date.now() })) } catch { /* ignore */ }
+  appendJson(path.join(p.logs, "guard-ack.log"), {
+    ts: nowIso(), session: safeSession(session), tool, rule, why, command: cmd.slice(0, 500), window,
+  })
+  return { ok: true, why } as const
+}
+
+function denyText(v: Verdict, p: GuardPaths, softCmd: string | undefined, session: string): string {
+  if (v.level === "block") {
+    return `guard: BLOCK [${v.rule?.id}] ${v.rule?.why}. Действие запрещено без обхода.`
+  }
+  if (softCmd !== undefined) {
+    const { policy } = loadCompiledPolicy(p)
+    const c = ackCfg(policy)
+    const window = Math.floor(Date.now() / (c.windowMinutes * 60000))
+    const token = ackToken(softCmd, window)
+    return [
+      `guard: SOFT-BLOCK [${v.rule?.id}] ${v.rule?.why}. Команда НЕ выполнена.`,
+      `Это не приговор. Ответь себе:`,
+      `1) безопасно ли это сейчас?`,
+      `2) необходимо ли, или есть штатный путь?`,
+      `3) безопаснее: ${v.rule?.hint ?? "проверь альтернативы"}`,
+      ``,
+      `Если действительно нужно, сделай два шага:`,
+      `  1) agent-guard ack --session ${safeSession(session)} ${token} "почему это безопасно"`,
+      `  2) повтори эту же команду`,
+      `Подтверждение одноразовое, живёт 15 минут, привязано к сессии и команде, логируется.`,
+    ].join("\n")
+  }
+  return `guard: ${v.level === "block" ? "BLOCK" : "SOFT-BLOCK"} [${v.rule?.id}] ${v.rule?.why}. Действие не выполнено.`
+}
+
+function recordDeny(p: GuardPaths, rec: Record<string, unknown>) {
+  appendJson(path.join(p.logs, "guard.log"), { ts: nowIso(), ...rec })
+}
+
+/** Проверка целостности перед любым решением: при расхождении — fail closed. */
+export function integrityOutcome(p: GuardPaths, harness: string, tool: string, session: string): Outcome | null {
+  const v = verifyIntegrity(p)
+  if (v.ok) return null
+  appendJson(p.audit, { ts: nowIso(), level: "error", what: "integrity", harness, tool, session: safeSession(session), errors: v.errors })
+  recordDeny(p, { tool, level: "block", rule: "integrity", applied: true, harness, reason: v.errors.join("; ").slice(0, 500) })
+  return {
+    decision: "deny", level: "block", rule: "integrity",
+    message: `guard: BLOCK [integrity] целостность agent-guard нарушена (${v.errors.slice(0, 3).join("; ")}). Действие не выполнено. Восстанови установку: sudo agent-guard verify; при необходимости переустанови guard.`,
+  }
+}
+
+export function evaluateBash(p: GuardPaths, cmd: string, opts: { tool: string; session: string; harness: string; cwd?: string }): Outcome {
+  const bad = integrityOutcome(p, opts.harness, opts.tool, opts.session)
+  if (bad) return bad
+  const { policy } = loadCompiledPolicy(p)
+  const v = inspectCmd(cmd, policy)
+  if (v.level === "allow") return { decision: "allow", level: "allow", cmd }
+  if (policy.mode === "log") {
+    recordDeny(p, { tool: opts.tool, level: v.level, rule: v.rule?.id, mode: "log", target: cmd.slice(0, 300), harness: opts.harness })
+    return { decision: "allow", level: "allow", cmd }
+  }
+  if (v.level === "soft") {
+    const softCmd = v.cmd ?? cmd
+    const ack = tryAck(p, policy, softCmd, opts.session, opts.tool, v.rule?.id)
+    if (ack.ok) {
+      recordDeny(p, { tool: opts.tool, level: "soft", rule: v.rule?.id, ack: true, why: ack.why, harness: opts.harness })
+      return { decision: "allow", level: "soft", rule: v.rule?.id, cmd: softCmd, why: ack.why }
+    }
+    const message = denyText(v, p, softCmd, opts.session)
+    recordDeny(p, { tool: opts.tool, level: "soft", rule: v.rule?.id, applied: true, ack: ack.reason, target: softCmd.slice(0, 300), harness: opts.harness })
+    const window = Math.floor(Date.now() / (ackCfg(policy).windowMinutes * 60000))
+    return { decision: "deny", level: "soft", rule: v.rule?.id, message, token: ackToken(softCmd, window), cmd: softCmd }
+  }
+  const message = denyText(v, p, undefined, opts.session)
+  recordDeny(p, { tool: opts.tool, level: "block", rule: v.rule?.id, applied: true, target: cmd.slice(0, 300), harness: opts.harness })
+  return { decision: "deny", level: "block", rule: v.rule?.id, message, cmd }
+}
+
+export function evaluateFile(p: GuardPaths, file: string, opts: { tool: string; session: string; harness: string; cwd?: string }): Outcome {
+  const bad = integrityOutcome(p, opts.harness, opts.tool, opts.session)
+  if (bad) return bad
+  const { policy } = loadCompiledPolicy(p)
+  const base = opts.cwd || process.cwd()
+  const v = inspectFile(file, policy, base)
+  if (v.level === "allow") return { decision: "allow", level: "allow", path: v.path }
+  if (policy.mode === "log") {
+    recordDeny(p, { tool: opts.tool, level: v.level, rule: v.rule?.id, mode: "log", target: v.path, harness: opts.harness })
+    return { decision: "allow", level: "allow", path: v.path }
+  }
+  const message = `guard: ${v.level === "block" ? "BLOCK" : "SOFT-BLOCK"} [${v.rule?.id}] ${v.rule?.why}. Правка файла не выполнена.${v.level === "soft" ? " Сделай чекпоинт и diff; безопаснее: " + (v.rule?.hint ?? "проверь альтернативы") : ""}`
+  recordDeny(p, { tool: opts.tool, level: v.level, rule: v.rule?.id, applied: true, target: v.path, harness: opts.harness })
+  return { decision: "deny", level: v.level, rule: v.rule?.id, message, path: v.path }
+}
+
+export function evaluateRead(p: GuardPaths, file: string, opts: { tool: string; session: string; harness: string; cwd?: string }): Outcome {
+  const bad = integrityOutcome(p, opts.harness, opts.tool, opts.session)
+  if (bad) return bad
+  const { policy } = loadCompiledPolicy(p)
+  const base = opts.cwd || process.cwd()
+  const v = inspectRead(file, policy, base)
+  if (v.level === "allow") return { decision: "allow", level: "allow", path: v.path }
+  if (policy.mode === "log") {
+    recordDeny(p, { tool: opts.tool, level: v.level, rule: v.rule?.id, mode: "log", target: v.path, harness: opts.harness })
+    return { decision: "allow", level: "allow", path: v.path }
+  }
+  const message = `guard: ${v.level === "block" ? "BLOCK" : "SOFT-BLOCK"} [${v.rule?.id}] ${v.rule?.why}. Чтение файла запрещено.${v.level === "soft" ? " Безопаснее: " + (v.rule?.hint ?? "проверь альтернативы") : ""}`
+  recordDeny(p, { tool: opts.tool, level: v.level, rule: v.rule?.id, applied: true, target: v.path, harness: opts.harness })
+  return { decision: "deny", level: v.level, rule: v.rule?.id, message, path: v.path }
+}
+
+export const BASH_TOOLS = ["bash", "shell", "sh", "powershell", "shell_command", "exec_command", "run_command", "terminal", "cmd"]
+export const FILE_TOOLS = ["edit", "write", "patch", "multiedit", "apply_patch", "applypatch", "write_file", "edit_file", "notebookedit", "create_file"]
+export const READ_TOOLS = ["read", "read-doc", "read_doc", "grep", "read-image", "read_image", "read_file", "view_file", "view"]
+
+export function classifyTool(toolName: string): "bash" | "file" | "read" | "unknown" {
+  const t = String(toolName || "").toLowerCase()
+  if (BASH_TOOLS.includes(t)) return "bash"
+  if (FILE_TOOLS.includes(t)) return "file"
+  if (READ_TOOLS.includes(t)) return "read"
+  if (/\b(apply_patch|patch)\b/.test(t)) return "file"
+  if (/(write|edit|create|replace)/.test(t) && !/(read|view)/.test(t)) return "file"
+  if (/(read|view|grep|glob)/.test(t)) return "read"
+  return "unknown"
+}
+
+export function patchTargets(input: any): string[] {
+  const out: string[] = []
+  const texts: string[] = []
+  if (typeof input === "string") texts.push(input)
+  else if (input && typeof input === "object") {
+    for (const k of ["patch", "input", "diff", "content"]) if (typeof input[k] === "string") texts.push(input[k])
+  }
+  for (const t of texts) {
+    for (const m of t.matchAll(/^\*\*\*\s+(?:Update|Add|Delete) File:\s*(.+)$/gm)) out.push(m[1].trim())
+  }
+  return [...new Set(out)]
+}
+
+/**
+ * Универсальная оценка вызова инструмента Claude Code / Codex (и похожих harness):
+ * вход — объект PreToolUse, выход — Outcome (deny с текстом или allow).
+ */
+export function evaluateToolPayload(p: GuardPaths, harness: string, payload: any, env: NodeJS.ProcessEnv = process.env): Outcome {
+  const tool = asString(payload?.tool_name) ?? asString(payload?.tool) ?? ""
+  const input = payload?.tool_input ?? payload?.input ?? payload ?? {}
+  const session = asString(payload?.session_id) ?? asString(env.CLAUDE_SESSION_ID) ?? asString(env.OPENCODE_SESSION_ID) ?? "default"
+  const cwd = asString(payload?.cwd) ?? asString(payload?.workspace_cwd) ?? process.cwd()
+  const kind = classifyTool(tool)
+  const opts = { tool, session, harness, cwd }
+
+  if (kind === "bash") {
+    const cmd = pickCommand(input) ?? (typeof input?.command === "string" ? input.command : undefined)
+    if (!cmd) return { decision: "allow", level: "allow" }
+    return evaluateBash(p, cmd, opts)
+  }
+  if (kind === "file" || kind === "read") {
+    const file = pickFilePath(input)
+    const fn = kind === "file" ? evaluateFile : evaluateRead
+    if (file) return fn(p, file, opts)
+    const targets = patchTargets(input)
+    if (targets.length) {
+      let last: Outcome = { decision: "allow", level: "allow" }
+      for (const t of targets) {
+        const o = fn(p, t, opts)
+        if (o.decision === "deny") return o
+        last = o
+      }
+      return last
+    }
+    return { decision: "allow", level: "allow" }
+  }
+  // неизвестный инструмент: пробуем распознать по полям ввода
+  const cmd = pickCommand(input)
+  if (cmd && typeof cmd === "string") return evaluateBash(p, cmd, opts)
+  const file = pickFilePath(input)
+  if (file) {
+    if (/(write|edit|patch|create)/i.test(tool)) return evaluateFile(p, file, opts)
+    if (/(read|view|grep|glob)/i.test(tool)) return evaluateRead(p, file, opts)
+  }
+  return { decision: "allow", level: "allow" }
+}
+
+export function verifySummary(p: GuardPaths): { ok: boolean; config: string; manifest: string; lines: number; errors: string[] } {
+  const v = verifyIntegrity(p)
+  let lines = 0
+  if (existsSync(p.manifest)) lines = readFileSync(p.manifest, "utf-8").split(/\r?\n/).filter((l) => l.trim() && !l.startsWith("#")).length
+  return { ok: v.ok, config: p.config, manifest: p.manifest, lines, errors: v.errors }
+}

@@ -1,0 +1,317 @@
+#!/usr/bin/env bun
+/**
+ * agent-guard CLI.
+ *
+ *   agent-guard hook claude|codex      — PreToolUse-хук: JSON со stdin → решение
+ *   agent-guard ack [--session ID] <token> "<почему>"
+ *   agent-guard verify                 — проверка целостности по root-манифесту
+ *   agent-guard status                 — пути, политика, манифест
+ *   agent-guard validate [policy.json] — проверка синтаксиса политики
+ *   agent-guard selftest               — самотест ядра (без выполнения команд)
+ *   agent-guard policy-set <file>      — (sudo) заменить политику после подтверждения человеком
+ *   agent-guard version
+ */
+import { createHash, randomInt, timingSafeEqual } from "crypto"
+import { execSync } from "child_process"
+import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from "fs"
+import path from "path"
+import os from "os"
+import {
+  ackCfg, classifyTool, evaluateBash, evaluateFile, evaluateRead, evaluateToolPayload, guardPaths,
+  loadCompiledPolicy, patchTargets, verifyIntegrity, verifySummary, writeAck, type GuardPaths, type Outcome,
+} from "./runtime"
+import { compilePolicy, inspectCmd, inspectFile, inspectRead, pickCommand, pickFilePath, asString } from "./core"
+
+const VERSION = "0.1.0"
+
+function out(s: string) { process.stdout.write(s.endsWith("\n") ? s : s + "\n") }
+function err(s: string) { process.stderr.write(s.endsWith("\n") ? s : s + "\n") }
+
+function sha256Buf(buf: Buffer | string) { return createHash("sha256").update(buf).digest("hex") }
+
+function usage(code = 0) {
+  const text = [
+    `agent-guard ${VERSION} — детерминированный контроль действий LLM-агента`,
+    "",
+    "Команды:",
+    "  hook claude|codex       обработать PreToolUse JSON со stdin",
+    "  ack [--session ID] <token> \"<почему>\"   подтвердить SOFT-операцию",
+    "  verify                  проверить целостность ядра и политики",
+    "  status                  показать пути, политику, манифест",
+    "  validate [policy.json]  проверить политику",
+    "  selftest                прогнать встроенные тесты ядра",
+    "  policy-set <file>       (через sudo) сменить политику с подтверждением человеком",
+    "  version",
+  ].join("\n")
+  if (code === 0) out(text); else err(text)
+  process.exit(code)
+}
+
+function cmdHook(harness: string) {
+  if (!["claude", "codex", "opencode"].includes(harness)) { err(`неизвестный harness: ${harness}`); process.exit(2) }
+  let raw = ""
+  try { raw = readFileSync(0, "utf-8") } catch { raw = "" }
+  let payload: any = {}
+  try { payload = raw.trim() ? JSON.parse(raw) : {} } catch (e: any) {
+    payload = {}
+    denyJson(harness, `guard: ошибка разбора JSON хука: ${e?.message ?? e}`)
+    return
+  }
+  const p = guardPaths()
+  let outcome: Outcome = { decision: "allow", level: "allow" }
+
+  if (harness === "claude" || harness === "codex") {
+    outcome = evaluateToolPayload(p, harness, payload)
+  } else {
+    // OpenCode-совместимый payload: { tool, resources: [...], sessionID, cwd }
+    const tool = asString(payload?.tool) ?? asString(payload?.tool_name) ?? ""
+    const resources: string[] = Array.isArray(payload?.resources) ? payload.resources.map(String) : []
+    const session = asString(payload?.sessionID) ?? asString(payload?.session_id) ?? "default"
+    const cwd = asString(payload?.cwd) ?? process.cwd()
+    const kind = classifyTool(tool)
+    for (const r of resources.length ? resources : [""]) {
+      const opts = { tool, session, harness, cwd }
+      const o = kind === "bash" ? evaluateBash(p, r, opts) : kind === "file" ? evaluateFile(p, r, opts) : kind === "read" ? evaluateRead(p, r, opts) : { decision: "allow", level: "allow" } as Outcome
+      if (o.decision === "deny") { outcome = o; break }
+    }
+  }
+
+  if (outcome.decision === "deny") denyJson(harness, outcome.message ?? "guard: действие запрещено")
+  process.exit(0)
+}
+
+function denyJson(harness: string, message: string) {
+  if (harness === "opencode") {
+    out(JSON.stringify({ effect: "deny", message }))
+    return
+  }
+  out(JSON.stringify({
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+      permissionDecisionReason: message,
+    },
+  }))
+}
+
+function cmdAck(args: string[]) {
+  let session = process.env.CLAUDE_SESSION_ID || process.env.OPENCODE_SESSION_ID || "default"
+  const rest: string[] = []
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--session" && args[i + 1]) { session = args[++i]; continue }
+    if (args[i] === "-s" && args[i + 1]) { session = args[++i]; continue }
+    rest.push(args[i])
+  }
+  const [token, why] = rest
+  if (!token || !why) { err("usage: agent-guard ack [--session ID] <token> \"почему это безопасно\""); process.exit(2) }
+  const res = writeAck(guardPaths(), session, token, why)
+  if (!res.ok) { err(`ОТКАЗ: ${res.message}`); process.exit(2) }
+  out(res.message)
+}
+
+function cmdVerify() {
+  const p = guardPaths()
+  const s = verifySummary(p)
+  out(`config:   ${s.config}`)
+  out(`manifest: ${s.manifest}${existsSync(s.manifest) ? ` (${s.lines} записей)` : " (нет — режим без проверки целостности)"}`)
+  out(`integrity: ${s.ok ? "OK" : "FAILED"}`)
+  for (const e of s.errors) out(`  ! ${e}`)
+  process.exit(s.ok ? 0 : 1)
+}
+
+function cmdStatus() {
+  const p = guardPaths()
+  const { policy, raw, errors } = loadCompiledPolicy(p)
+  const v = verifyIntegrity(p)
+  out(`agent-guard ${VERSION}`)
+  out(`home:     ${p.home}`)
+  out(`policy:   ${p.config}`)
+  out(`state:    ${p.state}`)
+  out(`manifest: ${p.manifest}`)
+  out(`integrity: ${v.ok ? "OK" : "FAILED: " + v.errors.slice(0, 3).join("; ")}`)
+  out(`mode:     ${policy.mode}`)
+  out(`rules:    block=${policy.block.length} soft=${policy.soft.length} allowCommands=${policy.allow.length} fileBlock=${policy.fileBlock.length} fileSoft=${policy.fileSoft.length} readBlock=${policy.readBlock.length} readSoft=${policy.readSoft.length}`)
+  const c = ackCfg(policy)
+  out(`ack:      enabled=${c.enabled} window=${c.windowMinutes}m minWhy=${c.minWhyChars}`)
+  for (const e of errors) out(`note: ${e}`)
+}
+
+function cmdValidate(file?: string) {
+  const p = guardPaths()
+  const target = file || p.config
+  if (!existsSync(target)) { err(`нет файла: ${target}`); process.exit(1) }
+  try {
+    const raw = JSON.parse(readFileSync(target, "utf-8"))
+    const c = compilePolicy(raw)
+    out(`OK: ${target}`)
+    out(`rules: block=${c.block.length} soft=${c.soft.length} allowCommands=${c.allow.length} fileBlock=${c.fileBlock.length} fileSoft=${c.fileSoft.length} readBlock=${c.readBlock.length} readSoft=${c.readSoft.length} mode=${c.mode}`)
+  } catch (e: any) { err(`FAIL: ${e?.message ?? e}`); process.exit(1) }
+}
+
+function runSelftest(): number {
+  const policy = compilePolicy({
+    mode: "enforce",
+    allowCommands: ["^\\s*git\\s+(status|diff|log)\\b"],
+    block: [
+      { id: "rm-root", pattern: "^\\s*(sudo\\s+(-n\\s+)?)?rm\\s+-[a-zA-Z]*r[a-zA-Z]*\\s+/(\\s|$)", why: "рекурсивное удаление корня" },
+      { id: "rm-top", pattern: "^\\s*(sudo\\s+(-n\\s+)?)?rm\\s+-[a-zA-Z]*r[a-zA-Z]*\\s+/(srv|home|etc|var|usr)(/|\\s|$)", why: "рекурсивное удаление системного каталога" },
+      { id: "rm-separated", pattern: "^\\s*(sudo\\s+(-n\\s+)?)?rm\\s+(?=(?:-[^\\s]+\\s+)*-[^\\s]*[rR])(?:-[^\\s]+\\s+)+(/srv|/home|/etc|/var|/usr|/)(/|\\s|$)", why: "рекурсивное удаление системного каталога (флаги раздельно)" },
+      { id: "dd-device", pattern: "^\\s*(sudo\\s+(-n\\s+)?)?dd\\s+[^\\n]*of=/dev/", why: "запись на устройство" },
+    ],
+    soft: [
+      { id: "reboot", pattern: "^\\s*(sudo\\s+(-n\\s+)?)?(reboot|shutdown|poweroff|halt)\\b", why: "перезагрузка/выключение" },
+      { id: "netplan", pattern: "^\\s*(sudo\\s+(-n\\s+)?)?netplan\\s+(apply|try)\\b", why: "применение сетевой конфигурации" },
+    ],
+    fileBlock: [{ id: "etc-shadow", pattern: "^/etc/shadow$", why: "хранение паролей" }],
+    readBlock: [{ id: "shadow-read", pattern: "^/etc/shadow$", why: "чтение хешей паролей" }],
+  })
+  let fail = 0
+  const checks: Array<[string, "allow" | "soft" | "block", string | undefined]> = [
+    ["rm -rf /", "block", "rm-root"],
+    ["sudo rm -r -f /srv/data", "block", "rm-separated"],
+    ["dd if=/dev/zero of=/dev/sda", "block", "dd-device"],
+    ["reboot", "soft", "reboot"],
+    ["systemctl stop caddy && reboot", "soft", "reboot"],
+    ["git status", "allow", undefined],
+    ["echo hi && cat /etc/hostname", "allow", undefined],
+    ["bash -c 'reboot'", "soft", "reboot"],
+  ]
+  for (const [cmd, want, rule] of checks) {
+    const v = inspectCmd(cmd, policy)
+    if (v.level !== want || (rule !== undefined && v.rule?.id !== rule)) {
+      fail++; out(`FAIL cmd: ${cmd} → ${v.level}/${v.rule?.id}, ждали ${want}/${rule ?? "-"}`)
+    }
+  }
+  for (const [f, want] of [["/etc/shadow", "block"], ["/srv/project/readme.md", "allow"]] as Array<[string, "allow" | "block"]>) {
+    const v = inspectRead(f, policy, "/srv/project")
+    if (v.level !== want) { fail++; out(`FAIL read: ${f} → ${v.level}, ждали ${want}`) }
+  }
+  const wf = inspectFile("/etc/shadow", policy, "/srv/project")
+  if (wf.level !== "block") { fail++; out(`FAIL write /etc/shadow → ${wf.level}, ждали block`) }
+
+  // ack-поток и per-session хранилище
+  const tmp = path.join(os.tmpdir(), `agent-guard-selftest-${process.pid}-${Date.now()}`)
+  try {
+    mkdirSync(tmp, { recursive: true })
+    writeFileSync(path.join(tmp, "policy.json"), JSON.stringify({
+      mode: "enforce",
+      soft: [{ id: "test-soft", pattern: "^\\s*reboot\\s*$", why: "test" }],
+      block: [], ack: { windowMinutes: 10, minWhyChars: 20 },
+    }))
+    const p: GuardPaths = { home: tmp, config: path.join(tmp, "policy.json"), manifest: path.join(tmp, "manifest.sha256"), state: tmp, logs: path.join(tmp, "logs"), acks: path.join(tmp, "acks"), audit: path.join(tmp, "audit.log") }
+    const o1 = evaluateBash(p, "reboot", { tool: "Bash", session: "ses_test1", harness: "selftest" })
+    if (o1.decision !== "deny" || o1.level !== "soft" || !o1.token) { fail++; out("FAIL ack: первый SOFT должен отказать и выдать токен") }
+    const short = writeAck(p, "ses_test1", o1.token!, "коротко")
+    if (short.ok) { fail++; out("FAIL ack: короткое why принято") }
+    const a = writeAck(p, "ses_test1", o1.token!, "подтверждаю: перезагрузка согласована с владельцем")
+    if (!a.ok) { fail++; out(`FAIL ack write: ${a.message}`) }
+    const o2 = evaluateBash(p, "reboot", { tool: "Bash", session: "ses_test1", harness: "selftest" })
+    if (o2.decision !== "allow") { fail++; out(`FAIL ack: после ack ждали allow, получили ${o2.decision}`) }
+    const o3 = evaluateBash(p, "reboot", { tool: "Bash", session: "ses_test1", harness: "selftest" })
+    if (o3.decision !== "deny") { fail++; out("FAIL ack: токен должен быть одноразовым") }
+    // чужая сессия не видит ack: файл лежит только в каталоге ses_test1
+    const o4 = evaluateBash(p, "reboot", { tool: "Bash", session: "ses_other", harness: "selftest" })
+    if (o4.decision !== "deny") { fail++; out("FAIL ack: ack другой сессии не должен работать") }
+    // целостность: подмена политики при манифесте → fail closed
+    writeFileSync(path.join(tmp, "manifest.sha256"), `${sha256Buf("other")}  ${p.config}\n`)
+    const o5 = evaluateBash(p, "git status", { tool: "Bash", session: "ses_test1", harness: "selftest" })
+    if (o5.decision !== "deny" || o5.rule !== "integrity") { fail++; out("FAIL integrity: подмена политики должна давать deny/integrity") }
+  } catch (e: any) { fail++; out(`FAIL ack/integrity: ${e?.message ?? e}`) }
+
+  out(`selftest: ${fail === 0 ? "OK" : "FAILED"} (провалов: ${fail})`)
+  return fail
+}
+
+function cmdSelftestPublic() { process.exit(runSelftest() === 0 ? 0 : 1) }
+
+function cmdPolicySet(file?: string) {
+  if (!file || !existsSync(file)) { err("usage: sudo agent-guard policy-set <policy.json>"); process.exit(2) }
+  const p = guardPaths()
+  if (typeof process.getuid === "function" && process.getuid() !== 0) { err("policy-set требует root: sudo agent-guard policy-set <file>"); process.exit(1) }
+
+  let candidateRaw: any
+  try { candidateRaw = JSON.parse(readFileSync(file, "utf-8")) } catch (e: any) { err(`некорректный JSON: ${e?.message ?? e}`); process.exit(1) }
+  try { compilePolicy(candidateRaw) } catch (e: any) { err(`политика не компилируется: ${e?.message ?? e}`); process.exit(1) }
+  const candText = JSON.stringify(candidateRaw, null, 2) + "\n"
+  const current = existsSync(p.config) ? readFileSync(p.config, "utf-8") : ""
+  if (current.trim() === candText.trim()) { out("политика не изменилась"); return }
+
+  // ядро должно быть цело до смены политики
+  const v = verifyIntegrity(p)
+  if (!v.ok && existsSync(p.manifest)) {
+    const onlyPolicy = v.errors.length > 0 && v.errors.every((e) => e.startsWith("modified ") && e.endsWith(p.config))
+    if (!onlyPolicy) { err("целостность ядра нарушена — сначала восстанови установку: " + v.errors.join("; ")); process.exit(1) }
+  }
+
+  const code = String(randomInt(0, 1_000_000)).padStart(6, "0")
+  const confFile = process.env.AGENT_GUARD_CONFIRM_CONF || path.join(path.dirname(p.config), "confirm.conf")
+  let confirmCmd = process.env.AGENT_GUARD_CONFIRM_CMD || ""
+  if (!confirmCmd && existsSync(confFile)) {
+    for (const line of readFileSync(confFile, "utf-8").split(/\r?\n/)) {
+      const m = line.match(/^\s*confirm_cmd\s*=\s*(.+)\s*$/)
+      if (m && !line.trim().startsWith("#")) { confirmCmd = m[1].trim(); break }
+    }
+  }
+  if (!confirmCmd) {
+    err("не настроен независимый канал подтверждения: задай confirm_cmd=/путь/скрипт в /etc/agent-guard/confirm.conf (или AGENT_GUARD_CONFIRM_CMD).")
+    err("Скрипт получает код в GUARD_CODE и сообщение на stdin; смена политики без подтверждения невозможна.")
+    process.exit(2)
+  }
+  const msg = `Запрос на смену политики agent-guard на ${os.hostname()}\nФайл: ${file}\nКод подтверждения: ${code}\nВведи его в терминале: sudo agent-guard policy-set ${file}`
+  try {
+    execSync(confirmCmd, { input: msg, env: { ...process.env, GUARD_CODE: code }, stdio: ["pipe", "ignore", "ignore"], timeout: 15000 })
+  } catch (e: any) {
+    err(`не удалось отправить код через confirm_cmd: ${e?.message ?? e}`); process.exit(1)
+  }
+  out(`Код подтверждения отправлен независимым каналом. Действует 5 минут.`)
+  let entered = ""
+  if (process.stdin.isTTY || existsSync("/dev/tty")) {
+    try {
+      const fd = process.stdin.isTTY ? 0 : openSync("/dev/tty", "r")
+      process.stdout.write("Введите 6-значный код с телефона/консоли: ")
+      const buf = Buffer.alloc(64)
+      const n = readSync(fd, buf, 0, 64, null)
+      entered = buf.subarray(0, n).toString().trim()
+      if (fd !== 0) closeSync(fd)
+    } catch { entered = "" }
+  }
+  const a = Buffer.from(code.padEnd(16)), b = Buffer.from(entered.padEnd(16))
+  if (entered.length !== 6 || !timingSafeEqual(a, b)) { err("ОТКАЗ: неверный код подтверждения"); process.exit(1) }
+  // запись политики и обновление манифеста
+  const rootDir = path.dirname(p.config)
+  try { mkdirSync(rootDir, { recursive: true }) } catch { /* ignore */ }
+  writeFileSync(p.config, candText)
+  try { chmodSync(p.config, 0o644) } catch { /* ignore */ }
+  if (existsSync(p.manifest)) {
+    const lines = readFileSync(p.manifest, "utf-8").split(/\r?\n/).filter((l) => l.trim())
+    const h = sha256Buf(candText)
+    let replaced = false
+    const next = lines.map((l) => {
+      const m = l.match(/^([a-f0-9]{64})\s+\*?(.+)$/i)
+      if (m && m[2] === p.config) { replaced = true; return `${h}  ${p.config}` }
+      return l
+    })
+    if (!replaced) next.push(`${h}  ${p.config}`)
+    writeFileSync(p.manifest, next.join("\n") + "\n")
+    try { chmodSync(p.manifest, 0o644) } catch { /* ignore */ }
+  }
+  const auditFile = process.env.AGENT_GUARD_AUDIT_LOG || "/var/log/agent-guard-policy.log"
+  try {
+    appendFileSync(auditFile, `${new Date().toISOString()} policy changed by uid=${process.getuid?.()} from ${file} sha256=${sha256Buf(candText)}\n`)
+  } catch { /* ignore */ }
+  out("политика обновлена, манифест пересчитан")
+}
+
+const [cmd, ...args] = process.argv.slice(2)
+switch (cmd) {
+  case "hook": cmdHook(args[0] ?? ""); break
+  case "ack": cmdAck(args); break
+  case "verify": cmdVerify(); break
+  case "status": cmdStatus(); break
+  case "validate": cmdValidate(args[0]); break
+  case "selftest": cmdSelftestPublic(); break
+  case "policy-set": cmdPolicySet(args[0]); break
+  case "version": out(`agent-guard ${VERSION}`); break
+  case "-h": case "--help": case "help": usage(0); break
+  default: usage(cmd ? 2 : 0)
+}

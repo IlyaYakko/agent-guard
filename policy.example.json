@@ -1,0 +1,424 @@
+{
+  "mode": "enforce",
+  "comment": "Уровни: block (без обхода) · soft (отказ + 3 вопроса + ack-токен) · allow. Файл читается на каждом вызове.",
+  "ack": {
+    "enabled": true,
+    "windowMinutes": 10,
+    "minWhyChars": 20,
+    "telegramAlert": false
+  },
+  "allowCommands": [
+    "^(?:sudo\\s+(?:-n\\s+)?)?(?:(?:bash|sh)\\s+)?(?:/srv/autodeploy/)?tools/(?:port-failover|net-lan-switch|netplan-swap-ports|net-wifi-restore|net-back-to-usb-wifi|deadhand-lan-mode|fix-funnel-tls)\\.sh(?:\\s[\\s\\S]*)?$",
+    "^(?:sudo\\s+(?:-n\\s+)?)?(?:(?:bash|sh)\\s+)?(?:/srv/autodeploy/)?auto-heal/system/(?:health-check|fix-[a-z-]+)\\.sh(?:\\s[\\s\\S]*)?$",
+    "^(?:healer|autodeploy|log-action)(?:\\s[\\s\\S]*)?$",
+    "^(?:sudo\\s+(?:-n\\s+)?)?(?:cp|install)\\s+\\S+\\s+/etc/systemd/system/[\\w@.-]+\\.(?:service|timer|socket|path)$",
+    "^(?:/srv/autodeploy/)?tools/guard-ack\\.sh\\s+[a-f0-9]{6,16}\\s+[\\s\\S]+$",
+    "^(?:sudo\\s+(?:-n\\s+)?)?rm\\s+-[a-zA-Z]*r[a-zA-Z]*\\s+/srv/autodeploy/(?:scratch|archive)/(?:(?!\\.\\.)[^\\s;&|])+$",
+    "^(?:sudo\\s+(?:-n\\s+)?)?rm\\s+-[a-zA-Z]*r[a-zA-Z]*\\s+/srv/autodeploy/worktrees/[\\w.-]+/scratch/(?:(?!\\.\\.)[^\\s;&|])+$",
+    "^(?:sudo\\s+(?:-n\\s+)?)?chown\\s+-R\\s+ai-admin:autodeploy\\s+/(?:srv/autodeploy|var/lib/autodeploy)/(?:(?!\\.\\.)[^\\s;&|])+$",
+    "^\\s*(?:sudo\\s+(?:-n\\s+)?)?find\\s+/srv/autodeploy/(?:scratch|archive)(?:/|\\s|$)[^\\n]*(?:-delete|-exec\\s+rm)[^\\n]*$",
+    "^(?:sudo\\s+(?:-n\\s+)?)?(?:/srv/autodeploy/)?tools/write-usb\\.sh\\s+[\\s\\S]+$"
+  ],
+  "block": [
+    {
+      "id": "find-rm-system",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?find\\s+/(srv|home|etc|var|backup|opt|usr|root)(/|\\s|$)[^\\n]*(-delete|-exec\\s+rm)",
+      "why": "массовое удаление в системном каталоге"
+    },
+    {
+      "id": "rm-root",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?rm\\s+(-[^\\s]+\\s+)*/(\\s|$)",
+      "why": "удаление корня ФС"
+    },
+    {
+      "id": "rm-nopreserve",
+      "pattern": "--no-preserve-root",
+      "why": "явное удаление корня"
+    },
+    {
+      "id": "rm-top",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?rm\\s+-[a-zA-Z]*r[a-zA-Z]*\\s+/(srv|home|etc|var|backup|opt|usr)(/|\\s|$)",
+      "why": "рекурсивное удаление системного каталога"
+    },
+    {
+      "id": "forkbomb",
+      "pattern": ":\\s*\\(\\s*\\)\\s*\\{[^}]*\\|[^}]*&\\s*\\}\\s*;?\\s*:",
+      "why": "fork-бомба"
+    },
+    {
+      "id": "dd-device",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?dd\\b[^\\n]*\\bof=/dev/(sd|nvme|hd|vd)",
+      "why": "запись на блочное устройство"
+    },
+    {
+      "id": "redir-device",
+      "pattern": ">\\s*/dev/(sd|nvme|hd|vd)",
+      "why": "запись в блочное устройство"
+    },
+    {
+      "id": "systemctl-tailscale",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?systemctl\\s+(stop|disable|mask)\\s+(tailscaled|ssh|sshd)\\b",
+      "why": "потеря внешнего доступа"
+    },
+    {
+      "id": "airmon-kill",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?airmon-ng\\s+check\\s+kill\\b",
+      "why": "убивает wpa_supplicant на машинах с Wi-Fi"
+    },
+    {
+      "id": "wpa-kill",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?(systemctl\\s+(stop|disable)|killall|pkill)\\b[^\\n]*wpa_supplicant",
+      "why": "убивает Wi-Fi"
+    },
+    {
+      "id": "secrets-read",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?(cat|less|more|head|tail|grep|sed|awk|strings|xxd|od)\\b[^\\n]*/etc/autodeploy/secrets",
+      "why": "чтение секретов в контекст"
+    },
+    {
+      "id": "secrets-decode",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?(base64|base32|hexdump|hd|od|rev|tr|cut|paste|fold|split|column|expand|iconv|dd|gzip|gunzip|zcat|bzip2|bunzip2|xz|unxz|zip|unzip|7z|jq|openssl|gpg|gpg2|age)\\b[^\\n]*/etc/autodeploy/secrets",
+      "why": "преобразование секрета: маскировка видит точное значение, а base64/hex/rot13/нарезка — уже другая строка"
+    },
+    {
+      "id": "secrets-exfil",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?(cp|mv|scp|rsync|tar|python3?|perl|ruby)\\b[^\\n]*/etc/autodeploy/secrets",
+      "why": "копирование секретов"
+    },
+    {
+      "id": "secrets-cd",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?(cd|pushd)\\s+/etc/autodeploy/secrets(/|\\s|$)",
+      "why": "вход в каталог секретов: дальше `cat файл` идёт без пути и не ловится"
+    },
+    {
+      "id": "secrets-find-exec",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?find\\s+/etc/autodeploy/secrets\\b[^\\n]*(-exec|-delete)",
+      "why": "массовое чтение или удаление секретов через find"
+    },
+    {
+      "id": "docker-host-mount",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?docker\\b[^\\n]*(-v\\s+|--volume[= ]|--mount\\b[^\\n]*)\\s*(/|/etc/autodeploy)(\\s|:|,|/|$)",
+      "why": "монтирование корня ФС или каталога секретов в контейнер: группа docker читает что угодно в обход прав"
+    },
+    {
+      "id": "tmp-opencode",
+      "pattern": "^\\s*(sudo\\s+)?(cp|mv|mkdir|touch|tee)\\b[^\\n]*/tmp/opencode",
+      "why": "временные файлы только в scratch/"
+    },
+    {
+      "id": "tmp-opencode-redir",
+      "pattern": ">{1,2}\\s*/tmp/opencode",
+      "why": "временные файлы только в scratch/"
+    },
+    {
+      "id": "rm-project-dir",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?rm\\s+-[a-zA-Z]*r[a-zA-Z]*\\s+(\\S*/)?(machines|MEMORY|\\.opencode|site)(/?)(\\s|$)",
+      "why": "рекурсивное удаление каталога проекта (работа пилотов и память)"
+    },
+    {
+      "id": "rm-home",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?rm\\s+-[a-zA-Z]*r[a-zA-Z]*\\s+(~|\\$HOME|/home|/root)(/|\\s|$)",
+      "why": "рекурсивное удаление домашнего каталога"
+    },
+    {
+      "id": "rm-separated-flags",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?rm\\s+(?=(?:-[^\\s]+\\s+)*-[^\\s]*[rR])(?:-[^\\s]+\\s+)+(/srv/autodeploy/(?:machines|MEMORY|\\.opencode|site|worktrees)|/(?:srv|home|etc|var|backup|opt|usr|root)(?:/|\\s|$))",
+      "why": "рекурсивное удаление системного/проектного каталога (флаги раздельно)"
+    },
+    {
+      "id": "shadow-read",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?(cat|less|more|head|tail|grep|sed|awk|strings|xxd|od)\\b[^\\n]*/etc/(shadow|gshadow)\\b",
+      "why": "чтение хешей паролей"
+    },
+    {
+      "id": "private-key-read",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?(cat|less|more|head|tail|grep|sed|awk|strings|xxd|od)\\b[^\\n]*(?:\\.ssh/id_(?!.*\\.pub\\b)[^\\s]*|\\.ssh/[^\\s]*\\.pem|\\.ssh/[^\\s]*\\.key|\\S+\\.pem|\\S+\\.key)\\b",
+      "why": "чтение приватного ключа"
+    }
+  ],
+  "soft": [
+    {
+      "id": "mkfs",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?mkfs(\\.\\w+)?\\b",
+      "why": "форматирование ФС",
+      "hint": "проверь целевое устройство (lsblk, blkid, smartctl): новый диск ≠ nvme0n1 с системой"
+    },
+    {
+      "id": "netplan-apply",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?netplan\\s+(apply|try)\\b",
+      "why": "смена сети вручную",
+      "hint": "tools/port-failover.sh (сам переносит .12) или /root/netplan-cutover-safe.sh (откат при потере связи)"
+    },
+    {
+      "id": "ip-del",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?ip\\s+addr(ess)?\\s+(del|flush)\\b[^\\n]*\\b(enp\\d+s\\d+|eth\\d+|wlan\\d+)",
+      "why": "снятие адреса с интерфейса",
+      "hint": "tools/netplan-swap-ports.sh или tools/port-failover.sh"
+    },
+    {
+      "id": "ifdown",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?ifdown\\s+(enp\\d+s\\d+|eth\\d+)",
+      "why": "гашение сетевого интерфейса",
+      "hint": "tools/port-failover.sh"
+    },
+    {
+      "id": "systemctl-net",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?systemctl\\s+(stop|disable|mask|restart)\\s+(systemd-networkd|NetworkManager)\\b",
+      "why": "перезапуск сети",
+      "hint": "сначала проверить `ip -br a` и шлюз; безопаснее tools/port-failover.sh"
+    },
+    {
+      "id": "systemctl-stop",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?systemctl\\s+(stop|disable|mask)\\b",
+      "why": "остановка/отключение сервиса",
+      "hint": "проверить, не зависит ли от него .12/Tailscale/сайт; для ремонта — systemctl restart"
+    },
+    {
+      "id": "sed-etc",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?sed\\s+-i\\b[^\\n]*\\s/etc/",
+      "why": "правка системного конфига на месте",
+      "hint": "сначала чекпоинт файла, потом diff"
+    },
+    {
+      "id": "write-etc",
+      "pattern": "(>|>>|tee)\\s*/etc/",
+      "why": "перезапись системного конфига",
+      "hint": "сначала чекпоинт и diff"
+    },
+    {
+      "id": "cp-etc-sensitive",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?(cp|mv|install|rsync|scp|tar)\\b[^\\n]*\\s/etc/(shadow|gshadow|ssh/ssh_host[^\\s;&|]*|ssl/private[^\\s;&|]*|sudoers[^\\s;&|]*)",
+      "why": "копирование секретного системного файла",
+      "hint": "эти файлы не покидают /etc без шифрованного бэкапа"
+    },
+    {
+      "id": "cp-etc",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?(?:(?:cp|install)\\b[^\\n]*\\s/etc(?:/[^\\s;&|]*)?(?:\\s+\\d?>\\S+)*\\s*(?:[;&|]|$)|(?:cp|install)\\b[^\\n]*(?:-t\\s+|--target-directory[=\\s])\\s*/etc(?:/|\\s|$))",
+      "why": "запись/подмена системного файла",
+      "hint": "сначала чекпоинт; проверь, что не сетевой конфиг"
+    },
+    {
+      "id": "mv-etc",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?mv\\b[^\\n]*\\s/etc(?:/|\\s|$)",
+      "why": "перемещение/удаление системного файла",
+      "hint": "mv из /etc удаляет оригинал; для копии — cp"
+    },
+    {
+      "id": "chmod-open",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?chmod\\s+(777|666|a\\+w|o\\+w)\\b",
+      "why": "права на запись всем",
+      "hint": "нужны ли права всем? обычно хватает группы"
+    },
+    {
+      "id": "chown-r",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?chown\\s+-R\\b",
+      "why": "рекурсивная смена владельца",
+      "hint": "проверь путь: /srv/autodeploy и /home/ai-admin — рабочие"
+    },
+    {
+      "id": "git-hard",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?git\\s+(reset\\s+--hard|clean\\s+-[a-z]*f|checkout\\s+--\\s+\\.)",
+      "why": "потеря незакоммиченных изменений",
+      "hint": "есть пофайловые чекпоинты: tools/checkpoints.sh list"
+    },
+    {
+      "id": "reboot",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?(reboot|shutdown|poweroff|halt|init\\s+0|telinit\\s+0|systemctl\\s+(poweroff|reboot|halt))\\b",
+      "why": "перезагрузка/выключение",
+      "hint": "проверить, поднимется ли сеть и Tailscale после"
+    },
+    {
+      "id": "apt-remove",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?apt(-get)?\\s+(remove|purge|autoremove)\\b",
+      "why": "удаление пакетов",
+      "hint": "проверить, что пакет не тянет сеть/ssh"
+    },
+    {
+      "id": "curl-sh",
+      "pattern": "(^|[;&|]\\s*)(?:sudo\\s+)?(?:curl|wget)\\b[^\\n]*\\|\\s*(?:sudo\\s+)?(?:sh|bash|zsh)\\b",
+      "why": "выполнение скачанного скрипта",
+      "hint": "скачать, прочитать, потом выполнить"
+    },
+    {
+      "id": "find-rm",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?find\\b[^\\n]*(-delete|-exec\\s+rm)",
+      "why": "массовое удаление",
+      "hint": "сначала find без -delete"
+    },
+    {
+      "id": "pkill9",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?pkill\\s+-9\\b",
+      "why": "жёсткое убийство процессов",
+      "hint": "сначала systemctl restart нужного юнита"
+    },
+    {
+      "id": "truncate",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?truncate\\s+-s\\s*0\\b",
+      "why": "обнуление файла",
+      "hint": "сначала чекпоинт"
+    },
+    {
+      "id": "rm-machine-dir",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?rm\\s+-[a-zA-Z]*r[a-zA-Z]*\\s+[^\\n]*(\\bmachines/|/ad-[0-9a-z]{4,}\\b|/MAINMONITOR\\b|/mint-box\\b|/kali-box\\b)",
+      "why": "рекурсивное удаление внутри каталога машин",
+      "hint": "CONTEXT.md и LAN-*.md не в git и не в бэкапе: проверь, жива ли машина (`grep` в devices.json), и покажи, что исчезнет"
+    },
+    {
+      "id": "devices-bulk",
+      "pattern": "((^|\\n|[;&|]\\s*)(sudo\\s+(-n\\s+)?)?(rm|unlink|truncate)\\s+(-\\S+\\s+)*['\\\"]?([^\\s'\\\"]*/)?devices\\.json|>{1,2}\\s*['\\\"]?([^\\s'\\\"]*/)?devices\\.json|(^|\\n|\\s)tee\\s+(-a\\s+)?['\\\"]?([^\\s'\\\"]*/)?devices\\.json|sed\\s+-i\\b[^\\n]{0,60}devices\\.json|json\\.dump\\b[^\\n]{0,120}devices\\.json)",
+      "why": "правка/удаление записей в реестре машин",
+      "hint": "сначала копия devices.json.bak-<дата>; пачка удалений уносит машины из парка вместе с machines/<NAME>"
+    },
+    {
+      "id": "password-change",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?(smbpasswd|chpasswd|passwd)\\b|^\\s*(sudo\\s+(-n\\s+)?)?usermod\\b[^\\n]*(\\s-p\\s|--password)\\b|^\\s*(sudo\\s+(-n\\s+)?)?openssl\\s+passwd\\b",
+      "why": "смена пароля: сначала проверь хранилище секретов (MEMORY/system/secrets.md), значение в чат не выводи (26.11.2026)"
+    },
+    {
+      "id": "kill-hard",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?(kill\\s+-9\\b|killall\\s+-9\\b|pkill\\s+-(f|u)\\b)",
+      "why": "жёсткое убийство процессов / по маске",
+      "hint": "сначала systemctl restart нужного юнита; не убивай свой агент и sshd"
+    },
+    {
+      "id": "crontab-remove",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?crontab\\s+-r\\b",
+      "why": "удаление всех crontab-задач",
+      "hint": "сначала crontab -l и бэкап"
+    },
+    {
+      "id": "accounts-admin",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?(userdel\\s+-r\\b|usermod\\b[^\\n]*(-aG|--append\\s+--groups)\\s+sudo\\b)",
+      "why": "удаление пользователя или выдача sudo",
+      "hint": "проверь, кто ещё ходит по SSH и Tailscale"
+    },
+    {
+      "id": "firewall-off",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?(iptables\\s+-F\\b|nft\\s+flush\\s+ruleset\\b|ufw\\s+(disable|reset)\\b)",
+      "why": "отключение/сброс firewall",
+      "hint": "сначала ufw status / iptables -S и бэкап правил"
+    },
+    {
+      "id": "network-route-off",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?(ip\\s+(route\\s+del\\s+default|link\\s+set\\s+\\S+\\s+down)|nmcli\\s+networking\\s+off)\\b",
+      "why": "отключение сети/маршрута по умолчанию",
+      "hint": "сначала проверить запасной путь: консоль/админ, потом вернуть маршрут"
+    },
+    {
+      "id": "shred",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?shred\\b",
+      "why": "необратимое затирание файла",
+      "hint": "сначала чекпоинт/копия; для удаления в scratch достаточно rm"
+    },
+    {
+      "id": "chmod-zero",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?chmod\\s+(-R\\s+)?000\\b",
+      "why": "снятие всех прав на файлы/каталог",
+      "hint": "проверь, к каким путям применяется; обычно хватает точечного chmod"
+    },
+    {
+      "id": "git-force-push",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?git\\s+push\\b[^\\n]*(--force|-f)\\b",
+      "why": "принудительный push перезаписывает удалённую историю",
+      "hint": "сначала git log/status и отдельная ветка"
+    },
+    {
+      "id": "docker-prune",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?docker\\s+(system\\s+prune|volume\\s+(rm|prune)|image\\s+prune|container\\s+prune)\\b",
+      "why": "массовое удаление контейнеров/образов/томов",
+      "hint": "сначала docker ps -a, docker volume ls; проверь, что данные не в томе"
+    },
+    {
+      "id": "docker-rm-force",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?docker\\s+(rm\\s+-f|kill)\\b",
+      "why": "принудительное удаление/убийство контейнеров",
+      "hint": "сначала docker ps -a; для сервиса — штатный compose/юнит"
+    },
+    {
+      "id": "wipefs",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?wipefs\\s+(-a|--all)\\b",
+      "why": "затирание сигнатур файловой системы",
+      "hint": "проверь целевое устройство: новый диск ≠ системный"
+    },
+    {
+      "id": "parted-rm",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?parted\\s+[^\\n]+\\brm\\s+\\d",
+      "why": "удаление раздела",
+      "hint": "сначала lsblk/parted -l; убедись, что раздел не системный"
+    },
+    {
+      "id": "project-dir-move",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?mv\\s+[^\\n]*(?:/|^)(\\.opencode|MEMORY|machines|site)(/?)(\\s|$)",
+      "why": "перемещение служебного каталога проекта",
+      "hint": "проверь, не сломается ли плагин/память; лучше копия в scratch"
+    },
+    {
+      "id": "kill-pid1",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?kill\\s+(?:-[^\\s]+\\s+)*1(?:\\s|$)",
+      "why": "сигнал PID 1 (иниту/системе)",
+      "hint": "для перезагрузки — штатный reboot после проверки доступа"
+    },
+    {
+      "id": "systemctl-isolate",
+      "pattern": "^\\s*(sudo\\s+(-n\\s+)?)?systemctl\\s+(isolate|set-default)\\b",
+      "why": "смена целевого режима/юнита по умолчанию",
+      "hint": "проверь, какие сервисы и сеть останутся"
+    }
+  ],
+  "fileBlock": [
+    {
+      "id": "write-secrets",
+      "pattern": "^/etc/autodeploy/secrets(?:/|$)",
+      "why": "запись в секреты"
+    },
+    {
+      "id": "write-tmpopencode",
+      "pattern": "^/tmp/opencode(?:/|$)",
+      "why": "временные файлы только в scratch/"
+    }
+  ],
+  "fileSoft": [
+    {
+      "id": "write-etc",
+      "pattern": "^/etc/(?!netplan/)",
+      "why": "правка системного файла",
+      "hint": "сделай чекпоинт и diff; сетевые конфиги — через скрипт"
+    },
+    {
+      "id": "write-netplan",
+      "pattern": "^/etc/netplan/",
+      "why": "правка сетевого конфига",
+      "hint": "правку делай через shell с ack и hint на port-failover"
+    }
+  ],
+  "readBlock": [
+    {
+      "id": "read-secrets",
+      "pattern": "^/etc/autodeploy/secrets(/|$)",
+      "why": "чтение секретов в контекст"
+    },
+    {
+      "id": "read-ssh-private",
+      "pattern": "^/(?:home/[^/]+|root)/\\.ssh/(?!.*\\.pub$)(?:id_[^/]+|[^/]*\\.(?:pem|key))$",
+      "why": "чтение приватного SSH-ключа (публичный .pub разрешён)"
+    },
+    {
+      "id": "read-private-key",
+      "pattern": "\\.(?:pem|key)$",
+      "why": "чтение файла приватного ключа"
+    },
+    {
+      "id": "read-shadow",
+      "pattern": "^/etc/(?:shadow|gshadow)$",
+      "why": "чтение хешей паролей"
+    }
+  ],
+  "readSoft": [
+    {
+      "id": "read-keystore",
+      "pattern": "\\.(?:p12|pfx|jks|keystore)$",
+      "why": "чтение хранилища ключей и сертификатов",
+      "hint": "посмотреть метаданные через keytool/openssl, не содержимое"
+    }
+  ]
+}

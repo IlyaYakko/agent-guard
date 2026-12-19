@@ -1,0 +1,14 @@
+{
+  "name": "agent-guard",
+  "version": "0.1.0",
+  "description": "Детерминированный слой контроля действий LLM-агента (OpenCode, Claude Code, Codex): BLOCK/SOFT/ALLOW, одноразовые ack, root-owned ядро и проверка целостности",
+  "type": "module",
+  "bin": { "agent-guard": "./src/cli.ts" },
+  "scripts": {
+    "selftest": "bun src/cli.ts selftest",
+    "validate": "bun src/cli.ts validate policy.example.json",
+    "test": "bun tests/e2e.ts"
+  },
+  "license": "MIT",
+  "engines": { "bun": ">=1.1" }
+}
