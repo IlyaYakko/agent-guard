@@ -325,6 +325,9 @@ try:
     check("dsh rerun idempotent",
           rc2 == 0 and open(pkg).read() == pkg_before and n_bak2 == n_bak
           and "уже содержит" in out2, out2)
+    check("dsh rerun keeps existing node_modules symlink",
+          os.path.islink(link) and os.path.realpath(link) == os.path.realpath(plugin)
+          and os.path.exists(f"{link}/lib/index.js"), out2)
 
     # auto-detect: desktop рядом с web — выбран desktop
     t_auto = f"{BASE}/dsh_auto"
@@ -351,7 +354,87 @@ try:
           rc == 0 and os.path.exists(f"{t2}/opt/adapters/dsh/lib/index.js")
           and "профиль" in out and "не найден" in out, out)
 
-    # ---------- 8. uninstall/rollback: чужие настройки сохраняются, dry-run ничего не меняет ----------
+    # ---------- 8. merge.ts: backup package.json/конфигов устойчив к занятому/read-only
+    # бэкапу, read-only package.json и сохраняет symlink package.json цели ----------
+    t_bak = f"{BASE}/merge_backup"
+    pdir_bak = f"{t_bak}/profile"
+    os.makedirs(pdir_bak)
+    merge_ts = os.path.join(ROOT, "src", "merge.ts")
+    js = r'''
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs"
+import path from "node:path"
+const { addDshBundleToProfile, removeDshBundleFromProfile } = await import(__MERGE__)
+const base = __BASE__
+const RealDate = Date
+globalThis.Date = class extends RealDate {
+  constructor(...a) { if (a.length === 0) super(2026, 0, 2, 3, 4, 5); else super(...a) }
+  static now() { return new RealDate(2026, 0, 2, 3, 4, 5).getTime() }
+}
+const assert = (cond, msg) => { if (!cond) { console.error("ASSERT: " + msg); process.exit(1) } }
+const mkProfile = (dir) => {
+  mkdirSync(dir, { recursive: true })
+  const pkg = path.join(dir, "package.json")
+  const text = JSON.stringify({
+    name: "dsh-profile-test", private: true, dependencies: {},
+    dsh: { profile: { bundles: ["@deepseek-ai/dsh-official"] } },
+  }, null, 2) + "\n"
+  writeFileSync(pkg, text)
+  return { pkg, text }
+}
+// 1) занятые/read-only кандидаты бэкапа на ту же секунду не мешают: берём следующий суффикс
+{
+  const { pkg, text } = mkProfile(path.join(base, "busy"))
+  const ts = "20260102-030405"
+  const b0 = `${pkg}.bak-${ts}`
+  const b1 = `${pkg}.bak-${ts}-1`
+  writeFileSync(b0, "old-ro-0\n"); chmodSync(b0, 0o444)
+  writeFileSync(b1, "old-ro-1\n"); chmodSync(b1, 0o444)
+  const r = addDshBundleToProfile(path.dirname(pkg), "/opt/agent-guard/adapters/dsh")
+  assert(r.code === 0 && r.changed, "add changed")
+  assert(r.backup === `${pkg}.bak-${ts}-2`, "picked next free backup name: " + r.backup)
+  assert(readFileSync(r.backup, "utf-8") === text, "backup content original")
+  assert(readFileSync(b0, "utf-8") === "old-ro-0\n" && readFileSync(b1, "utf-8") === "old-ro-1\n", "existing backups untouched")
+  assert(readFileSync(pkg, "utf-8").includes("agent-guard-dsh"), "package updated")
+}
+// 2) read-only package.json обновляется (read + backup wx + atomic rename), ошибка понятна
+{
+  const { pkg, text } = mkProfile(path.join(base, "readonly"))
+  chmodSync(pkg, 0o444)
+  const r = addDshBundleToProfile(path.dirname(pkg), "/opt/agent-guard/adapters/dsh")
+  assert(r.code === 0 && r.changed && r.backup, "readonly pkg updated")
+  assert(readFileSync(r.backup, "utf-8") === text, "readonly backup original")
+  assert(readFileSync(pkg, "utf-8").includes("agent-guard-dsh"), "readonly pkg content updated")
+}
+// 3) package.json — symlink (dotfiles): цель обновляется, ссылка сохраняется, бэкап рядом
+{
+  const dir = path.join(base, "symlink")
+  const { pkg, text } = mkProfile(dir)
+  const targetDir = path.join(base, "dotfiles")
+  mkdirSync(targetDir, { recursive: true })
+  const target = path.join(targetDir, "dsh-package.json")
+  writeFileSync(target, text)
+  const linkPkg = path.join(dir, "package.json")
+  writeFileSync(linkPkg, "")
+  // заменить обычный файл на symlink
+  const { unlinkSync } = await import("node:fs")
+  unlinkSync(linkPkg)
+  symlinkSync(target, linkPkg)
+  const r = addDshBundleToProfile(dir, "/opt/agent-guard/adapters/dsh")
+  assert(r.code === 0 && r.changed, "symlink add ok")
+  assert(lstatSync(linkPkg).isSymbolicLink() && readlinkSync(linkPkg) === target, "symlink preserved")
+  assert(readFileSync(target, "utf-8").includes("agent-guard-dsh"), "symlink target updated")
+  assert(path.dirname(r.backup) === dir && readFileSync(r.backup, "utf-8") === text, "backup next to symlink")
+  const rr = removeDshBundleFromProfile(dir)
+  assert(rr.code === 0 && rr.changed, "symlink remove ok")
+  assert(lstatSync(linkPkg).isSymbolicLink() && readFileSync(linkPkg, "utf-8") === text, "symlink restored by remove")
+}
+console.log("MERGE-BACKUP-OK")
+'''.replace("__MERGE__", json.dumps(merge_ts)).replace("__BASE__", json.dumps(t_bak))
+    pr = subprocess.run(["bun", "-e", js], text=True, capture_output=True, env=BASE_ENV)
+    check("merge backup robust (busy/read-only/symlink)",
+          pr.returncode == 0 and "MERGE-BACKUP-OK" in pr.stdout, pr.stdout + pr.stderr)
+
+    # ---------- 9. uninstall/rollback: чужие настройки сохраняются, dry-run ничего не меняет ----------
     t = f"{BASE}/uninstall"
     home = f"{t}/user"
     proj = f"{t}/proj"

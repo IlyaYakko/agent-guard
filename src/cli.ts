@@ -24,7 +24,7 @@ import {
 import { compilePolicy, inspectCmd, inspectFile, inspectRead, isSafeSecretInstall, pickFilePath, asString } from "./core"
 import { mergeHooksCli, mergeDshPatchCli, removeDshPatchCli, addDshBundleCli, removeHooksCli, removeDshBundleCli } from "./merge"
 
-const VERSION = "0.2.3-rc.1"
+const VERSION = "0.2.3-rc.2"
 
 function out(s: string) { process.stdout.write(s.endsWith("\n") ? s : s + "\n") }
 function err(s: string) { process.stderr.write(s.endsWith("\n") ? s : s + "\n") }
@@ -216,6 +216,7 @@ function cmdStatus() {
   out(`integrity: ${v.ok ? "OK" : "FAILED: " + v.errors.slice(0, 3).join("; ")}`)
   out(`mode:     ${policy.mode}`)
   out(`rules:    block=${policy.block.length} soft=${policy.soft.length} allowCommands=${policy.allow.length} fileBlock=${policy.fileBlock.length} fileSoft=${policy.fileSoft.length} readBlock=${policy.readBlock.length} readSoft=${policy.readSoft.length}`)
+  out(`tools:    unknown=${policy.unknownTools ?? "default (DSH deny, others allow)"} allowTools=${policy.allowTools.size} denyTools=${policy.denyTools.size}`)
   const c = ackCfg(policy)
   out(`ack:      enabled=${c.enabled} window=${c.windowMinutes}m minWhy=${c.minWhyChars}`)
   for (const e of errors) out(`note: ${e}`)
@@ -229,7 +230,7 @@ function cmdValidate(file?: string) {
     const raw = JSON.parse(readFileSync(target, "utf-8"))
     const c = compilePolicy(raw)
     out(`OK: ${target}`)
-    out(`rules: block=${c.block.length} soft=${c.soft.length} allowCommands=${c.allow.length} fileBlock=${c.fileBlock.length} fileSoft=${c.fileSoft.length} readBlock=${c.readBlock.length} readSoft=${c.readSoft.length} mode=${c.mode}`)
+    out(`rules: block=${c.block.length} soft=${c.soft.length} allowCommands=${c.allow.length} fileBlock=${c.fileBlock.length} fileSoft=${c.fileSoft.length} readBlock=${c.readBlock.length} readSoft=${c.readSoft.length} mode=${c.mode} unknownTools=${c.unknownTools ?? "default"} allowTools=${c.allowTools.size} denyTools=${c.denyTools.size}`)
   } catch (e: any) { err(`FAIL: ${e?.message ?? e}`); process.exit(1) }
 }
 

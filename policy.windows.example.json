@@ -1,7 +1,11 @@
 {
   "mode": "enforce",
+  "unknownTools": "deny",
   "comment": "Пример политики agent-guard для нативного Windows (PowerShell/cmd). Пути и правила адаптируй под машину.",
-  "ack": { "windowMinutes": 10, "minWhyChars": 20 },
+  "ack": {
+    "windowMinutes": 10,
+    "minWhyChars": 20
+  },
   "secretDirs": [
     "C:/ProgramData/agent-guard/secrets",
     "C:/ProgramData/agent-guard/private"
@@ -19,7 +23,7 @@
     },
     {
       "id": "format-disk",
-      "pattern": "^\\s*format(?:\\.com)?\\b",
+      "pattern": "^\\s*(?:format(?:\\.com)?\\s+(?:/[^\\s]+\\s+)*[A-Za-z]:|(?:Format-Volume|Clear-Disk|Initialize-Disk)\\b)",
       "why": "форматирование диска"
     },
     {

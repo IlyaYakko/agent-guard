@@ -10,7 +10,7 @@
  * битый JSON/неожиданная структура → файл не трогаем (fail closed);
  * backup (.bak-<ts>) только при реальном изменении; запись атомарная; symlink сохраняется.
  */
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "fs"
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "fs"
 import path from "path"
 
 export type HookHarness = "claude" | "codex" | "copilot" | "cursor" | "gemini"
@@ -200,14 +200,85 @@ function readJson(file: string): { exists: boolean; data: Json; raw: string } {
   return { exists: true, data, raw }
 }
 
+function resolveWriteTarget(filePath: string): string {
+  try {
+    return lstatSync(filePath).isSymbolicLink() ? realpathSync(filePath) : filePath
+  } catch {
+    return filePath
+  }
+}
+
+function sleepMs(ms: number) {
+  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) } catch { /* ignore */ }
+}
+
+function isTransientFsError(e: any): boolean {
+  const code = String(e?.code ?? "")
+  return code === "EPERM" || code === "EACCES" || code === "EBUSY"
+}
+
+/**
+ * Резервная копия рядом с filePath (имя `.bak-<ts>`, при занятом/существующем —
+ * `-1`, `-2`, ...). Пишем байты самим с флагом wx: нет TOCTOU-гонки и не
+ * переносим read-only/системные атрибуты исходника на бэкап (Windows EPERM),
+ * а занятый существующий бэкап просто пропускаем, взяв следующее имя.
+ * Для symlink читаем цель, бэкап кладём рядом с исходной ссылкой.
+ */
+function backupFile(filePath: string): string {
+  const link = resolveWriteTarget(filePath)
+  let data: Buffer
+  try {
+    data = readFileSync(link)
+  } catch (e: any) {
+    throw new Error(`не удалось сделать backup ${filePath}: чтение ${link}: ${e?.message ?? e}`)
+  }
+  const ts = stamp()
+  let lastErr: any
+  for (let i = 0; i < 50; i++) {
+    const bak = i === 0 ? `${filePath}.bak-${ts}` : `${filePath}.bak-${ts}-${i}`
+    try {
+      writeFileSync(bak, data, { mode: 0o600, flag: "wx" })
+      try { chmodSync(bak, 0o600) } catch { /* Windows */ }
+      return bak
+    } catch (e: any) {
+      lastErr = e
+      if (e?.code === "EEXIST") continue
+      // Гонка/read-only/занятый файл под тем же именем — пробуем следующее.
+      if (existsSync(bak)) continue
+      // Кратковременная блокировка (антивирус/индексатор/открытый файл).
+      if (isTransientFsError(e) && i < 9) { sleepMs(20); continue }
+      break
+    }
+  }
+  throw new Error(`не удалось сделать backup ${filePath}: ${lastErr?.message ?? lastErr}`)
+}
+
 function atomicWrite(target: string, text: string) {
   const dir = path.dirname(target) || "."
   mkdirSync(dir, { recursive: true })
-  const tmp = path.join(dir, `.${path.basename(target)}.${process.pid}.${Date.now()}.tmp`)
+  const tmp = path.join(dir, `.${path.basename(target)}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`)
   try {
     writeFileSync(tmp, text, { mode: 0o600 })
     try { chmodSync(tmp, 0o600) } catch { /* Windows */ }
-    renameSync(tmp, target)
+    let renamed = false
+    let lastErr: any
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        renameSync(tmp, target)
+        renamed = true
+        break
+      } catch (e: any) {
+        lastErr = e
+        // Windows: цель может быть временно занята/read-only; снимаем read-only и пробуем ещё.
+        if (isTransientFsError(e) && attempt < 4) {
+          try { chmodSync(target, 0o600) } catch { /* ignore */ }
+          sleepMs(30 * (attempt + 1))
+          continue
+        }
+        break
+      }
+    }
+    if (!renamed) throw lastErr
     try { chmodSync(target, 0o600) } catch { /* Windows */ }
   } catch (e) {
     try { unlinkSync(tmp) } catch { /* ignore */ }
@@ -229,7 +300,7 @@ export function mergeHooksFile(kind: Kind, filePath: string, binLink: string, op
       : mergeNested(copy, kind, desired)
   const event = hookLabel(kind)
   const changed = JSON.stringify(copy) !== orig
-  const link = existsSync(filePath) && lstatSync(filePath).isSymbolicLink() ? realpathSync(filePath) : filePath
+  const link = resolveWriteTarget(filePath)
 
   if (!changed) {
     const msg = dry
@@ -244,19 +315,7 @@ export function mergeHooksFile(kind: Kind, filePath: string, binLink: string, op
   }
 
   let backup: string | undefined
-  if (exists) {
-    const ts = stamp()
-    let bak = `${filePath}.bak-${ts}`
-    let i = 1
-    while (existsSync(bak)) bak = `${filePath}.bak-${ts}-${i++}`
-    try {
-      copyFileSync(link, bak)
-      try { chmodSync(bak, 0o600) } catch { /* Windows */ }
-    } catch (e: any) {
-      throw new Error(`не удалось сделать backup ${filePath}: ${e?.message ?? e}`)
-    }
-    backup = bak
-  }
+  if (exists) backup = backupFile(filePath)
   const text = JSON.stringify(copy, null, 2) + "\n"
   try {
     atomicWrite(link, text)
@@ -322,20 +381,9 @@ export function mergeDshPatchFile(patchFile: string, hooksPath: string, opts: { 
   if (dry) {
     return { code: 0, changed: true, existed: exists, target: patchFile, foreign: 0, message: `   dsh: [dry-run] будет ${exists ? "обновлён" : "создан"} блок в ${patchFile} (configPath: ${hooksPath})` }
   }
-  const link = exists && lstatSync(patchFile).isSymbolicLink() ? realpathSync(patchFile) : patchFile
+  const link = resolveWriteTarget(patchFile)
   let backup: string | undefined
-  if (exists) {
-    const ts = stamp()
-    let bak = `${patchFile}.bak-${ts}`
-    let i = 1
-    while (existsSync(bak)) bak = `${patchFile}.bak-${ts}-${i++}`
-    try {
-      copyFileSync(link, bak)
-    } catch (e: any) {
-      throw new Error(`не удалось сделать backup ${patchFile}: ${e?.message ?? e}`)
-    }
-    backup = bak
-  }
+  if (exists) backup = backupFile(patchFile)
   try { atomicWrite(link, next) } catch (e: any) { throw new Error(`не удалось записать ${patchFile}: ${e?.message ?? e}; файл не изменён`) }
   const msgs: string[] = []
   if (backup) msgs.push(`   dsh: backup ${backup}`)
@@ -376,12 +424,8 @@ export function removeDshPatchFile(patchFile: string, opts: { dryRun?: boolean }
   if (dry) {
     return { code: 0, changed: true, existed: true, target: patchFile, foreign: 0, message: `   dsh: [dry-run] старый мост будет удалён из ${patchFile}` }
   }
-  const link = lstatSync(patchFile).isSymbolicLink() ? realpathSync(patchFile) : patchFile
-  const ts = stamp()
-  let bak = `${patchFile}.bak-${ts}`
-  let i = 1
-  while (existsSync(bak)) bak = `${patchFile}.bak-${ts}-${i++}`
-  try { copyFileSync(link, bak) } catch (e: any) { throw new Error(`не удалось сделать backup ${patchFile}: ${e?.message ?? e}`) }
+  const link = resolveWriteTarget(patchFile)
+  const bak = backupFile(patchFile)
   try { atomicWrite(link, next) } catch (e: any) { throw new Error(`не удалось записать ${patchFile}: ${e?.message ?? e}; файл не изменён`) }
   return {
     code: 0, changed: true, existed: true, target: patchFile, foreign: 0, backup: bak,
@@ -435,12 +479,9 @@ export function addDshBundleToProfile(profileDir: string, linkDir: string, name 
   if (dry) {
     return { code: 0, changed: true, existed: true, target: manifestPath, foreign: 0, message: `   dsh: [dry-run] будет добавлен bundle ${name} (${depSpec})${addedBundle ? " и включён в dsh.profile.bundles" : ""} в ${manifestPath}` }
   }
-  const ts = stamp()
-  let bak = `${manifestPath}.bak-${ts}`
-  let i = 1
-  while (existsSync(bak)) bak = `${manifestPath}.bak-${ts}-${i++}`
-  try { copyFileSync(manifestPath, bak) } catch (e: any) { throw new Error(`не удалось сделать backup ${manifestPath}: ${e?.message ?? e}`) }
-  try { atomicWrite(manifestPath, next) } catch (e: any) { throw new Error(`не удалось записать ${manifestPath}: ${e?.message ?? e}; файл не изменён`) }
+  const link = resolveWriteTarget(manifestPath)
+  const bak = backupFile(manifestPath)
+  try { atomicWrite(link, next) } catch (e: any) { throw new Error(`не удалось записать ${manifestPath}: ${e?.message ?? e}; файл не изменён`) }
   return {
     code: 0, changed: true, existed: true, target: manifestPath, foreign: 0, backup: bak,
     message: `   dsh: backup ${bak}\n   dsh: bundle ${name} добавлен в ${manifestPath} (${depSpec})${addedBundle ? " и включён в dsh.profile.bundles" : ""}`,
@@ -530,23 +571,14 @@ export function removeHooksFile(kind: Kind, filePath: string, opts: { dryRun?: b
       message: `   ${kind}: хуков agent-guard нет — изменений нет${dry ? " [dry-run]" : ""}`,
     }
   }
-  const link = lstatSync(filePath).isSymbolicLink() ? realpathSync(filePath) : filePath
+  const link = resolveWriteTarget(filePath)
   if (dry) {
     return {
       code: 0, changed: true, existed: true, target: filePath, foreign,
       message: `   ${kind}: [dry-run] будет удалено хуков agent-guard: ${removed} из ${filePath}; чужих сохранено: ${foreign}`,
     }
   }
-  const ts = stamp()
-  let bak = `${filePath}.bak-${ts}`
-  let i = 1
-  while (existsSync(bak)) bak = `${filePath}.bak-${ts}-${i++}`
-  try {
-    copyFileSync(link, bak)
-    try { chmodSync(bak, 0o600) } catch { /* Windows */ }
-  } catch (e: any) {
-    throw new Error(`не удалось сделать backup ${filePath}: ${e?.message ?? e}`)
-  }
+  const bak = backupFile(filePath)
   try {
     atomicWrite(link, JSON.stringify(copy, null, 2) + "\n")
   } catch (e: any) {
@@ -605,12 +637,8 @@ export function removeDshBundleFromProfile(profileDir: string, name = "agent-gua
       message: `   dsh: [dry-run] будет удалён bundle ${name} из ${manifestPath}`,
     }
   }
-  const link = lstatSync(manifestPath).isSymbolicLink() ? realpathSync(manifestPath) : manifestPath
-  const ts = stamp()
-  let bak = `${manifestPath}.bak-${ts}`
-  let i = 1
-  while (existsSync(bak)) bak = `${manifestPath}.bak-${ts}-${i++}`
-  try { copyFileSync(link, bak) } catch (e: any) { throw new Error(`не удалось сделать backup ${manifestPath}: ${e?.message ?? e}`) }
+  const link = resolveWriteTarget(manifestPath)
+  const bak = backupFile(manifestPath)
   try { atomicWrite(link, next) } catch (e: any) { throw new Error(`не удалось записать ${manifestPath}: ${e?.message ?? e}; файл не изменён`) }
   return {
     code: 0, changed: true, existed: true, target: manifestPath, foreign: 0, backup: bak,

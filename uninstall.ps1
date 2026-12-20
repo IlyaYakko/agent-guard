@@ -67,7 +67,8 @@ if (-not $TargetHome) { $TargetHome = $env:USERPROFILE }
 $TargetHome = Resolve-FullPath $TargetHome
 
 $BinLink = Join-Path $BinDir "agent-guard.cmd"
-$ExeDest = Join-Path $BinDir "agent-guard.exe"
+$ExeDest = Join-Path $BinDir "agent-guard-core.exe"
+$LegacyExe = Join-Path $BinDir "agent-guard.exe"
 $PolicyDest = Join-Path $EtcDir "policy.json"
 $ManifestDest = Join-Path $EtcDir "manifest.sha256"
 $PathMarker = Join-Path $EtcDir "path-added.txt"
@@ -85,6 +86,8 @@ if ($bunCmd -and (Test-Path $RepoCli)) {
   $CliKind = "bun"; $BunPath = $bunCmd.Source; $CliPath = Resolve-FullPath $RepoCli
 } elseif (Test-Path $ExeDest) {
   $CliKind = "exe"; $CliPath = $ExeDest
+} elseif (Test-Path $LegacyExe) {
+  $CliKind = "exe"; $CliPath = $LegacyExe
 } elseif (Test-Path $BinLink) {
   $CliKind = "cmd"; $CliPath = $BinLink
 } else {
@@ -197,11 +200,13 @@ if (Test-Path $PathMarker) {
 if ($DryRun) {
   if (Test-Path $BinLink) { Write-Host "   bin: [dry-run] будет удалён $BinLink" }
   if (Test-Path $ExeDest) { Write-Host "   bin: [dry-run] будет удалён $ExeDest" }
+  if (Test-Path $LegacyExe) { Write-Host "   bin: [dry-run] будет удалён legacy $LegacyExe" }
   if (Test-Path (Join-Path $HomeDir "src")) { Write-Host "   ядро: [dry-run] будет удалён $(Join-Path $HomeDir 'src')" }
   if (Test-Path (Join-Path $HomeDir "adapters")) { Write-Host "   ядро: [dry-run] будет удалён $(Join-Path $HomeDir 'adapters')" }
 } else {
   if (Test-Path $BinLink) { Remove-Item -Force $BinLink; Write-Host "   bin: удалён $BinLink" }
   if (Test-Path $ExeDest) { Remove-Item -Force $ExeDest; Write-Host "   bin: удалён $ExeDest" }
+  if (Test-Path $LegacyExe) { Remove-Item -Force $LegacyExe; Write-Host "   bin: удалён legacy $LegacyExe" }
   if (Test-Path $BinDir) {
     $remaining = @(Get-ChildItem -Force -Path $BinDir -ErrorAction SilentlyContinue)
     if (($remaining.Count -eq 0) -and (Test-UnderDir $BinDir $HomeDir)) {

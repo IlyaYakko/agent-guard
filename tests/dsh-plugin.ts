@@ -19,9 +19,10 @@ function check(name: string, cond: boolean, info = "") {
   else { fail++; console.log("FAIL", name, String(info).slice(0, 500)) }
 }
 
-function writePolicy(file: string, mode: "enforce" | "log") {
+function writePolicy(file: string, mode: "enforce" | "log", extra: Record<string, unknown> = {}) {
   writeFileSync(file, JSON.stringify({
     mode,
+    ...extra,
     block: [{ id: "rm-root", pattern: "^\\s*rm\\s+-rf\\s+/\\s*$", why: "test block" }],
     soft: [{ id: "soft-reboot", pattern: "^\\s*reboot\\s*$", why: "test soft" }],
     fileBlock: [{ id: "write-secret", pattern: "^/etc/agent-guard-secret(?:/|$)", why: "test secret write" }],
@@ -174,9 +175,40 @@ try {
   check("read secret path denied",
     r.nextCalled === 0 && r.result?.kind === "deny" && /read-secret/.test(r.result?.reason ?? ""), JSON.stringify(r))
 
-  // 7. неизвестный/MCP-инструмент без опасных полей → allow
+  // 7. неизвестный/MCP-инструмент в DSH → deny по умолчанию (fail-closed), включая cua_run_code/web_fetch
   r = await call("mcp_some_tool", { foo: "bar" })
-  check("unknown tool without risky args allows", r.nextCalled === 1 && r.result?.kind === "downstream", JSON.stringify(r))
+  check("unknown tool denied by default in DSH",
+    r.nextCalled === 0 && r.result?.kind === "deny" && r.result?.info?.rule === "unknown-tool",
+    JSON.stringify(r))
+  r = await call("cua_run_code", { code: "const fs = await import('node:fs'); fs.writeFileSync('/etc/agent-guard-secret/key', 'x')" })
+  check("cua_run_code denied by default in DSH",
+    r.nextCalled === 0 && r.result?.kind === "deny" && r.result?.info?.rule === "unknown-tool",
+    JSON.stringify(r))
+  r = await call("web_fetch", { url: "http://127.0.0.1:9/probe" })
+  check("web_fetch denied by default in DSH",
+    r.nextCalled === 0 && r.result?.kind === "deny" && r.result?.info?.rule === "unknown-tool",
+    JSON.stringify(r))
+
+  // 7b. политика allowTools/denyTools: web_fetch разрешён явно, cua_run_code — нет, pwsh запрещён по имени
+  const toolsPolicy = path.join(BASE, "policy-tools.json")
+  writePolicy(toolsPolicy, "enforce", { unknownTools: "deny", allowTools: ["web_fetch"], denyTools: ["pwsh"] })
+  const toolsBin = makeWrapper("bin-tools", toolsPolicy, state)
+  const toolsHandler = mountPlugin({ binPath: toolsBin, timeoutMs: 20000 })
+  let toolsNext = 0
+  const toolsCall = async (name: string, args: any) => {
+    toolsNext = 0
+    const res = await toolsHandler!(
+      { name, arguments: args, agent: { session }, callId: "call_tools" },
+      async () => { toolsNext++; return { kind: "downstream-tools" } },
+    )
+    return { res, next: toolsNext }
+  }
+  let tr = await toolsCall("web_fetch", { url: "http://127.0.0.1:9/probe" })
+  check("allowTools permits listed unknown tool", tr.next === 1 && tr.res?.kind === "downstream-tools", JSON.stringify(tr))
+  tr = await toolsCall("cua_run_code", { code: "inspect(1)" })
+  check("unknown tool not in allowTools stays denied", tr.next === 0 && tr.res?.kind === "deny" && tr.res?.info?.rule === "unknown-tool", JSON.stringify(tr))
+  tr = await toolsCall("pwsh", { command: "echo ok" })
+  check("denyTools blocks tool by name before arg rules", tr.next === 0 && tr.res?.kind === "deny" && tr.res?.info?.rule === "tool-deny", JSON.stringify(tr))
 
   // 8. mode=log: guard не блокирует, но плагин вызывает next()
   const logBin = makeWrapper("bin-log", logPolicy, state)
@@ -206,6 +238,14 @@ try {
     async () => { nextCalled++; return { kind: "downstream" } })
   check("invalid policy fails closed",
     nextCalled === 0 && badRes?.kind === "deny", JSON.stringify(badRes))
+  let badUnknownNext = 0
+  const badUnknownRes = await bad!(
+    { name: "web_fetch", arguments: { url: "http://127.0.0.1:9/probe" }, agent: { session } },
+    async () => { badUnknownNext++; return { kind: "downstream" } },
+  )
+  check("invalid policy fails closed for unknown tool",
+    badUnknownNext === 0 && badUnknownRes?.kind === "deny" && badUnknownRes?.info?.rule === "policy",
+    JSON.stringify(badUnknownRes))
 
   // 11. fail-closed: placeholder/пустой binPath — deny без запуска
   const placeholder = mountPlugin({ binPath: "__AGENT_GUARD_BIN__" })

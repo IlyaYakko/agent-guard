@@ -92,6 +92,15 @@ jobs:
           if ($pj.dsh.profile.bundles -notcontains "agent-guard-dsh") { throw "dsh bundle not enabled" }
           $manifestText = Get-Content -Raw -Encoding UTF8 "$t\etc\manifest.sha256"
           if ($manifestText -notmatch "adapters\\dsh\\lib\\index\.js") { throw "dsh plugin not in manifest" }
+          # Повторная установка поверх существующего junction node_modules\agent-guard-dsh идемпотентна.
+          $dshPkgBefore = Get-Content -Raw -Encoding UTF8 "$t\home\.dsh\profiles\web\package.json"
+          & .\install.ps1 @common -Harness all
+          if ($LASTEXITCODE -ne 0) { throw "rerun install failed" }
+          $dshPkgAfter = Get-Content -Raw -Encoding UTF8 "$t\home\.dsh\profiles\web\package.json"
+          if ($dshPkgAfter -ne $dshPkgBefore) { throw "rerun changed dsh package.json" }
+          $dshLink = Get-Item -Force -LiteralPath "$t\home\.dsh\profiles\web\node_modules\agent-guard-dsh"
+          if (($dshLink.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) { throw "dsh link lost reparse point after rerun" }
+          if (-not (Test-Path -LiteralPath "$t\home\.dsh\profiles\web\node_modules\agent-guard-dsh\lib\index.js")) { throw "dsh junction broken after rerun" }
           $hook = '{"hook_event_name":"PreToolUse","session_id":"ses_ci","cwd":"C:/work","tool_name":"bash","tool_input":{"command":"Remove-Item -Recurse -Force C:\\\\Windows"}}'
           $out = $hook | & "$t\bin\agent-guard.cmd" hook codex
           if ($LASTEXITCODE -ne 0) { throw "hook failed" }
@@ -104,9 +113,12 @@ jobs:
           & .\uninstall.ps1 @ucommon -DryRun
           if ($LASTEXITCODE -ne 0) { throw "uninstall dry-run failed" }
           if (-not (Test-Path "$t\bin\agent-guard.cmd") -or -not (Test-Path "$t\opt\src\cli.ts")) { throw "uninstall dry-run changed files" }
+          if (-not (Test-Path "$t\bin\agent-guard-core.exe")) { throw "core exe missing after install" }
+          if (Test-Path "$t\bin\agent-guard.exe") { throw "legacy agent-guard.exe must not shadow .cmd wrapper" }
           & .\uninstall.ps1 @ucommon
           if ($LASTEXITCODE -ne 0) { throw "uninstall failed" }
           if (Test-Path "$t\bin\agent-guard.cmd") { throw "cmd wrapper still exists after uninstall" }
+          if (Test-Path "$t\bin\agent-guard-core.exe") { throw "core exe still exists after uninstall" }
           if (Test-Path "$t\opt\src") { throw "src still exists after uninstall" }
           if (-not (Test-Path "$t\etc\policy.json")) { throw "policy should be kept without -Purge" }
           $claudeAfter = Get-Content -Raw -Encoding UTF8 "$t\home\.claude\settings.json" | ConvertFrom-Json

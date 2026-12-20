@@ -109,13 +109,30 @@ export function loadCompiledPolicy(p: GuardPaths): { policy: CompiledPolicy; raw
   return { policy, raw, errors }
 }
 
-/** Сессия → безопасное имя каталога; нестандартные ID получают хеш (без коллизий). */
+/** Сессия → безопасное имя каталога (идемпотентно: безопасное имя не хешируется повторно). */
 function safeSession(id: string): string {
   const s = String(id || "").trim()
-  if (/^ses_[A-Za-z0-9]+$/.test(s)) return s
   if (!s) return "default"
-  const slug = s.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64)
+  // Безопасное имя каталога: только [A-Za-z0-9_.-], без ведущей/конечной точки
+  // (path traversal, Windows trailing dot, зарезервированные "." / ".." исключены).
+  if (/^[A-Za-z0-9_-](?:[A-Za-z0-9_.-]{0,126}[A-Za-z0-9_-])?$/.test(s)) return s
+  const slug = s.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64) || "_"
   return `${slug}-${createHash("sha256").update(s).digest("hex").slice(0, 8)}`
+}
+
+/**
+ * Session ID для показа в shell-команде `agent-guard ack --session ...`:
+ * безопасный токен — как есть, иначе одинарные кавычки (литерально в bash/sh и
+ * PowerShell). Если внутри есть одинарная кавычка/перевод строки — показываем
+ * идемпотентное нормализованное имя (safeSession), оно безопасно и указывает на
+ * тот же каталог ack.
+ */
+function sessionShellArg(id: string): string {
+  const s = String(id ?? "")
+  if (!s) return "''"
+  if (/^[A-Za-z0-9_.-]+$/.test(s) && !s.startsWith("-")) return s
+  if (!/['\r\n\0]/.test(s)) return `'${s}'`
+  return safeSession(s)
 }
 
 export function ackFile(p: GuardPaths, session: string, token: string): string {
@@ -200,7 +217,7 @@ function denyText(v: Verdict, policy: CompiledPolicy, softCmd: string | undefine
       `3) безопаснее: ${v.rule?.hint ?? "проверь альтернативы"}`,
       ``,
       `Если действительно нужно, сделай два шага:`,
-      `  1) agent-guard ack --session ${safeSession(session)} ${token} "почему это безопасно"`,
+      `  1) agent-guard ack --session ${sessionShellArg(session)} ${token} "почему это безопасно"`,
       `  2) повтори эту же команду`,
       `Подтверждение одноразовое, живёт 15 минут, привязано к сессии и команде, логируется.`,
     ].join("\n")
@@ -238,12 +255,22 @@ function policyFailureOutcome(
   }
 }
 
-export function evaluateBash(p: GuardPaths, cmd: string, opts: { tool: string; session: string; harness: string; cwd?: string }): Outcome {
+type EvalOpts = { tool: string; session: string; harness: string; cwd?: string; _policy?: CompiledPolicy }
+
+/** Echo подготовленной политики: прямой вызов проверяет integrity/policy, evaluateToolPayload передаёт уже проверенную. */
+function policyOrOutcome(p: GuardPaths, opts: EvalOpts): { policy: CompiledPolicy } | { outcome: Outcome } {
+  if (opts._policy) return { policy: opts._policy }
   const bad = integrityOutcome(p, opts.harness, opts.tool, opts.session)
-  if (bad) return bad
+  if (bad) return { outcome: bad }
   const loaded = loadCompiledPolicy(p)
-  if (loaded.errors.length) return policyFailureOutcome(p, opts, loaded.errors)
-  const policy = loaded.policy
+  if (loaded.errors.length) return { outcome: policyFailureOutcome(p, opts, loaded.errors) }
+  return { policy: loaded.policy }
+}
+
+export function evaluateBash(p: GuardPaths, cmd: string, opts: EvalOpts): Outcome {
+  const prepared = policyOrOutcome(p, opts)
+  if ("outcome" in prepared) return prepared.outcome
+  const policy = prepared.policy
   const v = inspectCmd(cmd, policy)
   if (v.level === "allow") return { decision: "allow", level: "allow", cmd }
   if (policy.mode === "log") {
@@ -267,12 +294,10 @@ export function evaluateBash(p: GuardPaths, cmd: string, opts: { tool: string; s
   return { decision: "deny", level: "block", rule: v.rule?.id, message, cmd }
 }
 
-export function evaluateFile(p: GuardPaths, file: string, opts: { tool: string; session: string; harness: string; cwd?: string }): Outcome {
-  const bad = integrityOutcome(p, opts.harness, opts.tool, opts.session)
-  if (bad) return bad
-  const loaded = loadCompiledPolicy(p)
-  if (loaded.errors.length) return policyFailureOutcome(p, opts, loaded.errors)
-  const policy = loaded.policy
+export function evaluateFile(p: GuardPaths, file: string, opts: EvalOpts): Outcome {
+  const prepared = policyOrOutcome(p, opts)
+  if ("outcome" in prepared) return prepared.outcome
+  const policy = prepared.policy
   const base = opts.cwd || process.cwd()
   const v = inspectFile(file, policy, base)
   if (v.level === "allow") return { decision: "allow", level: "allow", path: v.path }
@@ -285,12 +310,10 @@ export function evaluateFile(p: GuardPaths, file: string, opts: { tool: string; 
   return { decision: "deny", level: v.level, rule: v.rule?.id, message, path: v.path }
 }
 
-export function evaluateRead(p: GuardPaths, file: string, opts: { tool: string; session: string; harness: string; cwd?: string }): Outcome {
-  const bad = integrityOutcome(p, opts.harness, opts.tool, opts.session)
-  if (bad) return bad
-  const loaded = loadCompiledPolicy(p)
-  if (loaded.errors.length) return policyFailureOutcome(p, opts, loaded.errors)
-  const policy = loaded.policy
+export function evaluateRead(p: GuardPaths, file: string, opts: EvalOpts): Outcome {
+  const prepared = policyOrOutcome(p, opts)
+  if ("outcome" in prepared) return prepared.outcome
+  const policy = prepared.policy
   const base = opts.cwd || process.cwd()
   const v = inspectRead(file, policy, base)
   if (v.level === "allow") return { decision: "allow", level: "allow", path: v.path }
@@ -366,23 +389,52 @@ export function evaluateToolPayload(p: GuardPaths, harness: string, rawPayload: 
   const input = payload?.tool_input ?? payload?.input ?? payload ?? {}
   const session = asString(payload?.session_id) ?? asString(env.CLAUDE_SESSION_ID) ?? asString(env.OPENCODE_SESSION_ID) ?? "default"
   const cwd = asString(payload?.cwd) ?? asString(payload?.workspace_cwd) ?? process.cwd()
-  const kind = classifyTool(tool)
   const opts = { tool, session, harness, cwd }
+
+  // Fail-closed для ЛЮБОГО вызова: даже неизвестный инструмент без command/path
+  // сначала проходит проверку целостности и загрузку политики.
+  const bad = integrityOutcome(p, harness, tool, session)
+  if (bad) return bad
+  const loaded = loadCompiledPolicy(p)
+  if (loaded.errors.length) return policyFailureOutcome(p, opts, loaded.errors)
+  const policy = loaded.policy
+  const evalOpts: EvalOpts = { ...opts, _policy: policy }
+  const kind = classifyTool(tool)
+  const lower = tool.trim().toLowerCase()
+  const denyTool = policy.denyTools.has(lower)
+  const allowTool = policy.allowTools.has(lower)
+  const unknownMode = policy.unknownTools ?? (harness === "dsh" ? "deny" : "allow")
+
+  if (denyTool || (kind === "unknown" && !allowTool && unknownMode === "deny")) {
+    const rule = denyTool ? "tool-deny" : "unknown-tool"
+    const why = denyTool
+      ? `инструмент ${tool || "<без имени>"} запрещён политикой denyTools`
+      : `инструмент ${tool || "<без имени>"} не распознан политикой; разреши его в allowTools или unknownTools="allow"`
+    if (policy.mode === "log") {
+      recordDeny(p, { tool, level: "block", rule, mode: "log", target: tool.slice(0, 300), harness })
+      return { decision: "allow", level: "allow" }
+    }
+    recordDeny(p, { tool, level: "block", rule, applied: true, target: tool.slice(0, 300), harness, reason: why })
+    return {
+      decision: "deny", level: "block", rule,
+      message: `guard: BLOCK [${rule}] ${why}. Действие не выполнено.`,
+    }
+  }
 
   if (kind === "bash") {
     const cmd = pickCommand(input) ?? (typeof input?.command === "string" ? input.command : undefined)
     if (!cmd) return { decision: "allow", level: "allow" }
-    return evaluateBash(p, cmd, opts)
+    return evaluateBash(p, cmd, evalOpts)
   }
   if (kind === "file" || kind === "read") {
     const file = pickFilePath(input)
     const fn = kind === "file" ? evaluateFile : evaluateRead
-    if (file) return fn(p, file, opts)
+    if (file) return fn(p, file, evalOpts)
     const targets = patchTargets(input)
     if (targets.length) {
       let last: Outcome = { decision: "allow", level: "allow" }
       for (const t of targets) {
-        const o = fn(p, t, opts)
+        const o = fn(p, t, evalOpts)
         if (o.decision === "deny") return o
         last = o
       }
@@ -390,13 +442,14 @@ export function evaluateToolPayload(p: GuardPaths, harness: string, rawPayload: 
     }
     return { decision: "allow", level: "allow" }
   }
-  // неизвестный инструмент: пробуем распознать по полям ввода
+  // неизвестный инструмент, явно разрешённый (allowTools или unknownTools=allow):
+  // пробуем распознать по полям ввода.
   const cmd = pickCommand(input)
-  if (cmd && typeof cmd === "string") return evaluateBash(p, cmd, opts)
+  if (cmd && typeof cmd === "string") return evaluateBash(p, cmd, evalOpts)
   const file = pickFilePath(input)
   if (file) {
-    if (/(write|edit|patch|create)/i.test(tool)) return evaluateFile(p, file, opts)
-    if (/(read|view|grep|glob)/i.test(tool)) return evaluateRead(p, file, opts)
+    if (/(write|edit|patch|create)/i.test(tool)) return evaluateFile(p, file, evalOpts)
+    if (/(read|view|grep|glob)/i.test(tool)) return evaluateRead(p, file, evalOpts)
   }
   return { decision: "allow", level: "allow" }
 }

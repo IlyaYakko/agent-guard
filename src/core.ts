@@ -37,6 +37,16 @@ export type Policy = {
   /** Узкое разрешение штатной установки секрета из srcDir в destDir. */
   secretInstall?: SecretInstallCfg
   allowCommands?: string[]
+  /**
+   * Решение для инструментов, не распознанных как shell/file/read:
+   * "allow" или "deny". Если поле не задано, для DSH действует "deny"
+   * (fail-closed), для остальных harness — "allow" (совместимость).
+   */
+  unknownTools?: "allow" | "deny"
+  /** Точные имена (без учёта регистра) неизвестных инструментов, разрешённых при unknownTools="deny". */
+  allowTools?: string[]
+  /** Точные имена инструментов, всегда запрещённых (BLOCK [tool-deny]), даже если они распознаны. */
+  denyTools?: string[]
   block?: Rule[]
   soft?: Rule[]
   fileBlock?: Rule[]
@@ -50,6 +60,9 @@ type CompiledSecretInstall = SecretInstallCfg & { reOne: RegExp; reT: RegExp }
 export type CompiledPolicy = {
   raw: Policy
   mode: "log" | "enforce"
+  unknownTools?: "allow" | "deny"
+  allowTools: Set<string>
+  denyTools: Set<string>
   allow: RegExp[]
   block: CompiledRule[]
   soft: CompiledRule[]
@@ -546,9 +559,29 @@ export function compilePolicy(raw: Policy): CompiledPolicy {
   // mode: отсутствие — enforce (как в README), опечатка/мусор — ошибка validate, не тихий log.
   const mode: "log" | "enforce" = (raw.mode === undefined || raw.mode === null) ? "enforce" : raw.mode
   if (mode !== "enforce" && mode !== "log") throw new Error(`mode: ${JSON.stringify(raw.mode)} (ожидается "enforce" или "log")`)
+  const unknownTools = (raw.unknownTools === undefined || raw.unknownTools === null) ? undefined : raw.unknownTools
+  if (unknownTools !== undefined && unknownTools !== "allow" && unknownTools !== "deny") {
+    throw new Error(`unknownTools: ${JSON.stringify(raw.unknownTools)} (ожидается "allow" или "deny")`)
+  }
+  const toolNameList = (value: unknown, field: string): string[] => {
+    if (value === undefined || value === null) return []
+    if (!Array.isArray(value)) throw new Error(`${field} должен быть массивом имён инструментов`)
+    return value.map((v, i) => {
+      if (typeof v !== "string" || !v.trim()) throw new Error(`${field}[${i}] должен быть непустой строкой`)
+      return v.trim().toLowerCase()
+    })
+  }
+  const allowTools = toolNameList(raw.allowTools, "allowTools")
+  const denyTools = toolNameList(raw.denyTools, "denyTools")
+  const denySet = new Set(denyTools)
+  const overlap = [...new Set(allowTools)].filter((n) => denySet.has(n))
+  if (overlap.length) throw new Error(`allowTools и denyTools пересекаются: ${overlap.join(", ")}`)
   return {
     raw,
     mode,
+    unknownTools,
+    allowTools: new Set(allowTools),
+    denyTools: denySet,
     allow: (raw.allowCommands ?? []).map((p) => new RegExp(`^(?:${p})$`, "i")),
     block: compileRules(raw.block),
     soft: compileRules(raw.soft),

@@ -1,11 +1,16 @@
 # agent-guard — детерминированный контроль действий LLM-агента
 
 > **Версии:** `v0.1.0` (тег `v0.1.0-linux-only`) — **Linux only (WSL)**, исходная проверенная версия.
-> `v0.2.3-rc.1` (тег `v0.2.3-rc.1`) — кандидат к живому тесту Windows/DSH Desktop: установка
-> закреплена на теге/релизе (не `main`), внутренний транспорт `agent-guard hook dsh` отдаёт
-> структурированный вердикт `{agentGuard: ...}`, DSH-плагин обрабатывает `exec.signal` и
-> завершает дерево процессов по таймауту/отмене, добавлены `uninstall.sh`/`uninstall.ps1`
-> (dry-run, откат конфигов, `--purge`). Живой прогон на Windows/DSH Desktop ещё не выполнен.
+> `v0.2.3-rc.2` (тег `v0.2.3-rc.2`) — кандидат после первого живого прогона Windows/DSH Desktop:
+> любой вызов, включая неизвестные инструменты, проходит проверку целостности/политики
+> (fail-closed); для DSH неизвестные инструменты по умолчанию получают `BLOCK [unknown-tool]`
+> (`allowTools`/`denyTools`/`unknownTools`), исправлены ack session ID, `format-disk` на
+> `Format-List`, backup/junction в `install.ps1` и выбор `.cmd`-обёртки вместо сырого `.exe`
+> по PATH. rc.1 был первым живым прогоном; найденные дефекты исправлены здесь, повторный
+> живой прогон rc.2 ещё предстоит.
+> `v0.2.3-rc.1` (тег `v0.2.3-rc.1`) — первый кандидат к живому тесту: установка закреплена
+> на теге/релизе (не `main`), структурированный `hook dsh`, `exec.signal`/таймаут с деревом
+> процессов, `uninstall.sh`/`uninstall.ps1`; живой прогон выявил дефекты, исправленные в rc.2.
 > `v0.2.2` (тег `v0.2.2`) — **Linux + macOS + нативный Windows без WSL** (`install.sh` / `install.ps1`,
 > `policy.windows.example.json`), адаптеры для Claude Code, Codex, GitHub Copilot CLI, Cursor,
 > Gemini CLI, OpenCode и **DeepSeek Harness (нативный Cordis-плагин `tools/pre-execute`)**. К релизу
@@ -109,7 +114,7 @@
 Для установки бери **закреплённый тег**, а не плавающий `main`:
 
 ```bash
-git clone --branch v0.2.3-rc.1 --depth 1 https://github.com/IlyaYakko/agent-guard.git
+git clone --branch v0.2.3-rc.2 --depth 1 https://github.com/IlyaYakko/agent-guard.git
 cd agent-guard
 
 # 1) план без изменений (показать человеку):
@@ -122,7 +127,7 @@ sudo ./install.sh --harness codex --policy policy.example.json
 ### Windows (нативно, без WSL)
 
 ```powershell
-git clone --branch v0.2.3-rc.1 --depth 1 https://github.com/IlyaYakko/agent-guard.git
+git clone --branch v0.2.3-rc.2 --depth 1 https://github.com/IlyaYakko/agent-guard.git
 cd agent-guard
 
 # план (ничего не меняет):
@@ -135,11 +140,13 @@ cd agent-guard
 - `Scope Auto` (по умолчанию): от имени администратора — `System` (ядро/политика в
   `C:\ProgramData\agent-guard` с ACL Administrators/SYSTEM, Users — только чтение, обёртка
   `bin\agent-guard.cmd`), без прав администратора — `User` (`%LOCALAPPDATA%\agent-guard`);
-  явно — `-Scope System|User`;
+  явно — `-Scope System|User`. В `bin` ставятся обёртка `agent-guard.cmd` и ядро
+  `agent-guard-core.exe`: сырой `agent-guard.exe` не попадает под имя в PATH и не перехватывает
+  `.cmd`-обёртку (legacy `agent-guard.exe` от rc.1 удаляется при установке/удалении);
 - `install.ps1` берёт `dist\agent-guard-windows-x64.exe`, иначе скачивает бинарник из
   GitHub Releases (`releases/download/<ReleaseTag>/agent-guard-windows-x64.exe`) и **сверяет его
   SHA256 с `SHA256SUMS` того же тега** (для локального exe можно передать `-Sha256 <hex>`; без него —
-  предупреждение), иначе `bun` + `src`. По умолчанию `ReleaseTag = v0.2.3-rc.1` (переопределить:
+  предупреждение), иначе `bun` + `src`. По умолчанию `ReleaseTag = v0.2.3-rc.2` (переопределить:
   `-ReleaseTag` или env `AGENT_GUARD_RELEASE_TAG`); политика и DSH-плагин при скачивании тоже
   берутся из этого тега, не из `main`;
 - хуки пишутся в `%USERPROFILE%\.codex\hooks.json`, `%USERPROFILE%\.claude\settings.json` и т.д.;
@@ -170,6 +177,13 @@ Cordis с `cordis.patch.yml`) — без экспериментального `@
 инструментов (`pwsh`, `read`, `write`, `edit`, `apply_patch`, `grep`, `glob`, MCP и др.), передаёт
 вызов во внутренний структурированный транспорт `agent-guard hook dsh` и возвращает DSH
 типизированный `PreToolDecision`: allow → `next()`, deny → `{ kind: 'deny', reason, info }`.
+**Любой** вызов, включая инструменты, не распознанные как shell/file/read, сначала проходит
+проверку целостности и политики; в DSH неизвестные инструменты по умолчанию получают
+`BLOCK [unknown-tool]` (например, `cua_run_code`, `plugin_manager`, `schedule_list`, `web_fetch`,
+`run_code`). Разрешить конкретные — `allowTools` в политике; `denyTools` запрещает инструмент
+по имени до разбора аргументов. `cua_run_code`/`run_code` — произвольный код: если явно
+разрешить их через `allowTools`, файловые/shell-правила regex не станут границей для кода
+внутри; держи их запрещёнными, если это не осознанное решение.
 Вердикт `hook dsh` — `{agentGuard: {schema, decision, level, rule, message}}`; `SOFT` остаётся
 `deny` с `level: "soft"` (пауза и ack агента, **не** человеческий approval; нативный `ask` в rc
 не включается). При `exec.signal` (отмена) плагин возвращает `deny` и завершает дерево процессов;
@@ -333,10 +347,18 @@ env, statusLine, плагины, MCP) и, возможно, проектные `
 
 JSON-файл, читается на каждом вызове:
 - `block` / `soft` — правила для shell-команд (`pattern` — регулярное выражение,
-  `why`, `hint`);
-- `fileBlock` / `fileSoft` — запись/правка файлов;
-- `readBlock` / `readSoft` — чтение;
+  `why`, `hint`); только `soft` shell-правил даёт ack-токен;
+- `fileBlock` / `fileSoft` — запись/правка файлов (`fileSoft` — SOFT-отказ без
+  ack-токена: повтор не подтверждается через `ack`);
+- `readBlock` / `readSoft` — чтение (`readSoft` — также запрет без ack-токена);
 - `allowCommands` — явные разрешения (сравниваются с командой целиком);
+- `unknownTools`: `"allow"` или `"deny"` — решение для инструментов, не распознанных как
+  shell/file/read. Если поле не задано: для DSH действует `"deny"` (fail-closed), для остальных
+  harness — `"allow"` (совместимость). Неизвестное значение — ошибка `validate`;
+- `allowTools`: массив точных имён (без учёта регистра) неизвестных инструментов, разрешённых
+  при `unknownTools: "deny"`; `denyTools`: массив имён, всегда запрещённых `BLOCK [tool-deny]`
+  до разбора аргументов. Пересечение `allowTools`/`denyTools` — ошибка `validate`. Эти поля не
+  отключают проверку целостности; `allowTools` лишь снимает запрет `unknown-tool`;
 - `secretDirs` — каталоги секретов: любое упоминание пути в команде (в т.ч. через
   кавычки, переменные, `//`, `./`, обёртки, подстановки) — `BLOCK [secrets-anywhere]`;
 - `secretInstall` — узкое исключение для штатной установки секрета:
@@ -368,8 +390,9 @@ sudo agent-guard policy-set my-policy.json
 
 ## Подтверждение SOFT (ack)
 
-После SOFT-отказа команда не выполнена; агент получает вопросы, безопасную
-альтернативу и токен. Повтор возможен только после явного `ack`:
+После SOFT-отказа shell-команда не выполнена; агент получает вопросы, безопасную
+альтернативу и токен. Повтор возможен только после явного `ack` (только для shell-`soft`:
+`fileSoft`/`readSoft` — SOFT-отказ без ack-токена, повтор тоже блокируется):
 
 ⚠️ **Это не подтверждение человеком:** токен и причину оформляет сам агент, поэтому SOFT — пауза
 для осознанного решения модели, а не human gate. Человеческий контроль — только у смены политики
@@ -497,7 +520,7 @@ Windows — `%LOCALAPPDATA%\agent-guard`), `AGENT_GUARD_AUDIT`,
 bun src/cli.ts selftest
 bun src/cli.ts validate policy.example.json
 bun src/cli.ts validate policy.windows.example.json
-bun tests/e2e.ts                    # hook/ack/integrity/secretDirs + copilot/cursor/gemini + hook dsh
+bun tests/e2e.ts                    # hook/ack/integrity/secretDirs + copilot/cursor/gemini + hook dsh + unknownTools
 AGENT_GUARD_TEST_TMP="$PWD/../scratch" bun tests/dsh-plugin.ts  # DSH tools/pre-execute, exec.signal, timeout/дерево, fail-closed
 AGENT_GUARD_TEST_TMP="$PWD/../scratch" python3 tests/install-scenarios.py  # install+uninstall: harness, DSH, dry-run, битый JSON, symlink
 ```
@@ -515,8 +538,30 @@ AGENT_GUARD_TEST_TMP="$PWD/../scratch" python3 tests/install-scenarios.py  # ins
 Release-сборка бинарников (`agent-guard-linux-x64`, `linux-arm64`, `darwin-x64`,
 `darwin-arm64`, `windows-x64.exe`) — `.github/workflows/release.yml` (по тегу `v*`).
 
-## Статус v0.2.3-rc.1 (20.12.2026)
+## Статус v0.2.3-rc.2 (21.12.2026)
 
+- **v0.2.3-rc.2:** исправлен критический дефект fail-closed: `evaluateToolPayload` больше не
+  возвращает `allow` для неизвестных инструментов/вызовов без command/path до проверки
+  целостности и политики. При испорченной policy/manifest теперь отказывают и `cua_run_code`,
+  `plugin_manager`, `schedule_list`, `web_fetch` (`BLOCK [integrity]`/`[policy]`), как и
+  распознанные инструменты.
+- Для DSH неизвестные инструменты по умолчанию запрещены (`BLOCK [unknown-tool]`); добавлены
+  `unknownTools`, `allowTools`, `denyTools` в политику (валидация в `validate`/`status`,
+  `policy.windows.example.json` — `unknownTools: "deny"`, число правил 12/10/3 не менялось).
+  Это закрывает обход `cua_run_code` через Node `fs` при здоровом guard: пока инструмент не
+  разрешён явно, он не вызывается.
+- Исправлены дефекты первого живого прогона: двойная нормализация session ID в `ack`
+  (`SOFT`-команда теперь использует исходный ID с корректным quoting); `format-disk` больше не
+  блокирует `Format-List`/`Format-Table`, но блокирует дисковые `format`/`Format-Volume`/`Clear-Disk`/
+  `Initialize-Disk`; backup/junction в `install.ps1`/`merge.ts` устойчивее к EPERM и повторной
+  установке; Windows-ядро ставится как `agent-guard-core.exe`, чтобы PATH выбирал
+  `agent-guard.cmd`, а не сырой `.exe`.
+- **Живой прогон v0.2.3-rc.1** на Windows/DSH Desktop `0.3.0-rc.4` подтвердил реальный
+  `uninstall.ps1`, восстановление после перезагрузки, BLOCK/SOFT/ack и fail-closed при
+  испорченной policy/обёртке с внешним watcher; также выявил перечисленные дефекты и
+  ограничения regex-правил (inline-код, `-File`/`-EncodedCommand`, `Invoke-Expression`,
+  `Start-Process` и др.). Задержка ~241 мс на проверяемый вызов измерена в rc.1, но не
+  оптимизировалась; повторный живой прогон rc.2 ещё предстоит.
 - **v0.2.3-rc.1:** установка закреплена на теге/релизе (`git clone --branch v0.2.3-rc.1`,
   `install.ps1 -ReleaseTag v0.2.3-rc.1`; не `main`); release-workflow проверяет совпадение
   тега с версией в `package.json`, `src/cli.ts` и `adapters/dsh/package.json`.
@@ -534,9 +579,7 @@ Release-сборка бинарников (`agent-guard-linux-x64`, `linux-arm64
   безопасная остановка при битом JSON (ядро не удаляется), сохранение политики/журналов
   по умолчанию и `--purge`/`-Purge`, удаление только добавленной установщиком записи PATH
   на Windows. Сценарии install+uninstall проверяются в `tests/install-scenarios.py`.
-- **Живой прогон Windows/DSH Desktop `0.3.0-rc.4` ещё не выполнен**; rc предназначен для
-  изолированного тестового профиля/VM, а не для основного профиля. `policy.example.json`
-  (23 block / 38 soft / 10 allowCommands) не менялся.
+- `policy.example.json` (23 block / 38 soft / 10 allowCommands) не менялся.
 
 - **v0.2.2:** нативный DSH-плагин `adapters/dsh` (`agent-guard-dsh`) на `tools/pre-execute`
   вместо Claude-hooks bridge: все инструменты DSH (`pwsh`, `read`, `write`, `edit`, `apply_patch`,

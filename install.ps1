@@ -12,7 +12,7 @@
 #   -BinaryPath — локальный agent-guard.exe; иначе берётся dist\agent-guard-windows-x64.exe,
 #                 релиз GitHub (releases/download/<ReleaseTag>/agent-guard-windows-x64.exe,
 #                 SHA256 сверяется с SHA256SUMS того же тега) или bun + src.
-#   -ReleaseTag — закреплённый тег релиза/исходников (по умолчанию v0.2.3-rc.1;
+#   -ReleaseTag — закреплённый тег релиза/исходников (по умолчанию v0.2.3-rc.2;
 #                 можно переопределить env AGENT_GUARD_RELEASE_TAG). Все сетевые файлы
 #                 (exe, SHA256SUMS, политика, плагин) берутся из одного тега, не из main.
 #   -Sha256 — ожидаемый SHA256 локального exe (для скачанного проверяется автоматически).
@@ -73,10 +73,64 @@ function Download-File([string]$url, [string]$dst) {
 function Sha256File([string]$path) {
   return (Get-FileHash -Algorithm SHA256 -Path $path).Hash.ToLower()
 }
+function Get-PathItem([string]$p) {
+  $item = Get-Item -Force -LiteralPath $p -ErrorAction SilentlyContinue
+  if ($item) { return $item }
+  # Битый symlink/junction: Get-Item может вернуть пусто — смотрим запись в родителе.
+  $parent = Split-Path -Parent $p
+  $leaf = Split-Path -Leaf $p
+  if ($parent -and (Test-Path -LiteralPath $parent)) {
+    $child = Get-ChildItem -Force -LiteralPath $parent -ErrorAction SilentlyContinue |
+      Where-Object { $_.Name -ieq $leaf } | Select-Object -First 1
+    if ($child) { return $child }
+  }
+  return $null
+}
+function Get-DshLinkState([string]$p) {
+  $item = Get-PathItem $p
+  if (-not $item) { return @{ Kind = "none"; Target = "" } }
+  if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+    return @{ Kind = "real"; Target = "" }
+  }
+  $target = ""
+  try {
+    $t = $item.Target
+    if ($t -is [System.Array]) { $t = $t[0] }
+    if ($t) { $target = [string]$t }
+  } catch { }
+  if (-not $target) {
+    try {
+      $di = New-Object -TypeName System.IO.DirectoryInfo -ArgumentList $p
+      $lt = $di.LinkTarget
+      if ($lt) { $target = [string]$lt }
+    } catch { }
+  }
+  return @{ Kind = "link"; Target = $target }
+}
+function Normalize-TargetPath([string]$p) {
+  if (-not $p) { return "" }
+  $s = $p -replace '^\\\\\?\\', ''
+  try { $s = [System.IO.Path]::GetFullPath($s) } catch { }
+  return $s.TrimEnd('\', '/')
+}
+function Test-SameTargetPath([string]$a, [string]$b) {
+  $na = Normalize-TargetPath $a
+  $nb = Normalize-TargetPath $b
+  if (-not $na -or -not $nb) { return $false }
+  return [string]::Equals($na, $nb, [System.StringComparison]::OrdinalIgnoreCase)
+}
+function Remove-DshReparsePoint([string]$p, $item) {
+  # Directory.Delete(path, false) удаляет только сам junction/symlink, не содержимое цели.
+  if (($item.Attributes -band [IO.FileAttributes]::Directory) -ne 0) {
+    [System.IO.Directory]::Delete($p, $false)
+  } else {
+    [System.IO.File]::Delete($p)
+  }
+}
 
 if (-not $ReleaseTag) {
   if ($env:AGENT_GUARD_RELEASE_TAG) { $ReleaseTag = $env:AGENT_GUARD_RELEASE_TAG }
-  else { $ReleaseTag = "v0.2.3-rc.1" }
+  else { $ReleaseTag = "v0.2.3-rc.2" }
 }
 if ($ReleaseTag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$') {
   Fail "некорректный -ReleaseTag '$ReleaseTag' (ожидается тег вида v0.2.3-rc.1)"
@@ -106,7 +160,10 @@ if (-not $TargetHome) { $TargetHome = $env:USERPROFILE }
 $TargetHome = Resolve-FullPath $TargetHome
 
 $BinLink = Join-Path $BinDir "agent-guard.cmd"
-$ExeDest = Join-Path $BinDir "agent-guard.exe"
+# Ядро называется не agent-guard.exe: иначе PATHEXT (.EXE раньше .CMD) выбирает сырой exe
+# мимо .cmd-обёртки, и он ищет policy в ProgramData вместо путей установки.
+$ExeDest = Join-Path $BinDir "agent-guard-core.exe"
+$LegacyExe = Join-Path $BinDir "agent-guard.exe"
 $PolicyDest = Join-Path $EtcDir "policy.json"
 $ManifestDest = Join-Path $EtcDir "manifest.sha256"
 $DshHooksFile = Join-Path $EtcDir "dsh-hooks.json"
@@ -266,6 +323,8 @@ function Get-Targets {
 $Targets = Get-Targets
 
 function Install-DshPlugin([bool]$dry) {
+  $linkParent = Join-Path $DshProfileDir "node_modules"
+  $link = Join-Path $linkParent "agent-guard-dsh"
   if (Test-Path $DshPatchFile) {
     $rmArgs = @("merge-dsh-hooks", $DshPatchFile, "--remove")
     if ($dry) { $rmArgs += "--dry-run" }
@@ -276,8 +335,22 @@ function Install-DshPlugin([bool]$dry) {
     Write-Host "   dsh: профиль $DshProfileDir не найден — плагин скопирован в $DshPluginDir, но не подключён (открой DSH Desktop/CLI или укажи -DshProfile)"
     return
   }
+  $linkState = Get-DshLinkState $link
+  if ($linkState.Kind -eq "real") {
+    Fail "dsh: $link уже существует и не является junction/symlink — чужой каталог/файл не трогаю; удали или переименуй его вручную и повтори установку"
+  }
+  if ((Test-Path -LiteralPath $linkParent) -and (-not (Test-Path -LiteralPath $linkParent -PathType Container))) {
+    Fail "dsh: $linkParent существует и не является каталогом — не трогаю"
+  }
   if ($dry) {
     Write-Host "   dsh: нативный плагин $DshPluginDir (bin $BinLink) → профиль $ResolvedDshProfile ($DshProfileDir)"
+    if ($linkState.Kind -eq "link") {
+      if (Test-SameTargetPath $linkState.Target $DshPluginDir) {
+        Write-Host "   dsh: ссылка $link уже указывает на $DshPluginDir"
+      } else {
+        Write-Host "   dsh: существующая ссылка $link ($($linkState.Target)) будет безопасно пересоздана на $DshPluginDir"
+      }
+    }
     try { Invoke-Cli @("dsh-profile-add", $DshProfileDir, "--link", $DshPluginDir, "--dry-run") | Out-Null } catch { }
     if ($LASTEXITCODE -ne 0) { Fail "dsh-profile-add --dry-run не прошёл для $DshProfileDir" }
     $dshCmd = Get-Command dsh -ErrorAction SilentlyContinue
@@ -296,16 +369,37 @@ function Install-DshPlugin([bool]$dry) {
   }
   try { Invoke-Cli @("dsh-profile-add", $DshProfileDir, "--link", $DshPluginDir) | Out-Null } catch { }
   if ($LASTEXITCODE -ne 0) { Fail "не удалось добавить bundle в $DshProfileDir\package.json" }
-  $nm = Join-Path $DshProfileDir "node_modules"
-  if (-not (Test-Path $nm)) { New-Item -ItemType Directory -Force -Path $nm | Out-Null }
-  $link = Join-Path $nm "agent-guard-dsh"
-  $existing = $null
-  if (Test-Path $link) { $existing = Get-Item -Force $link -ErrorAction SilentlyContinue }
-  if ($existing -and -not ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-    Write-Host "   dsh: WARN: $link уже существует и не ссылка — оставляю как есть"
+  if (-not (Test-Path -LiteralPath $linkParent)) {
+    New-Item -ItemType Directory -Force -Path $linkParent | Out-Null
+  }
+  $linkState = Get-DshLinkState $link
+  if ($linkState.Kind -eq "real") {
+    Fail "dsh: $link уже существует и не является junction/symlink — чужой каталог/файл не трогаю; удали или переименуй его вручную и повтори установку"
+  }
+  if ($linkState.Kind -eq "link") {
+    if (Test-SameTargetPath $linkState.Target $DshPluginDir) {
+      Write-Host "   dsh: ссылка $link уже указывает на $DshPluginDir — оставляю"
+    } else {
+      try {
+        $item = Get-PathItem $link
+        if (-not $item) { throw "ссылка исчезла" }
+        Remove-DshReparsePoint $link $item
+      } catch {
+        Fail "dsh: не удалось безопасно заменить существующую ссылку $link : $($_.Exception.Message)"
+      }
+      try {
+        New-Item -ItemType Junction -Path $link -Target $DshPluginDir -ErrorAction Stop | Out-Null
+      } catch {
+        Fail "dsh: не удалось создать junction $link → $DshPluginDir : $($_.Exception.Message)"
+      }
+      Write-Host "   dsh: существующая ссылка $link пересоздана → $DshPluginDir"
+    }
   } else {
-    if ($existing) { Remove-Item -Force $link -ErrorAction SilentlyContinue }
-    New-Item -ItemType Junction -Path $link -Target $DshPluginDir -ErrorAction Stop | Out-Null
+    try {
+      New-Item -ItemType Junction -Path $link -Target $DshPluginDir -ErrorAction Stop | Out-Null
+    } catch {
+      Fail "dsh: не удалось создать junction $link → $DshPluginDir : $($_.Exception.Message)"
+    }
   }
   Write-Host "   dsh: плагин подключён в профиль $ResolvedDshProfile ($DshProfileDir) через fallback"
 }
@@ -377,6 +471,10 @@ $installedFiles = New-Object System.Collections.ArrayList
 if ($CliKind -eq "binary") {
   Copy-Item -Force $ExeSource $ExeDest
   [void]$installedFiles.Add($ExeDest)
+  # Убираем старый agent-guard.exe (rc.1), который по PATH перехватывал .cmd-обёртку.
+  if ((Test-Path $LegacyExe) -and ($NoRoot -or $Scope -ne "System" -or $IsAdmin)) {
+    try { Remove-Item -Force $LegacyExe -ErrorAction SilentlyContinue } catch { }
+  }
 } else {
   Copy-Item -Force (Join-Path $ScriptDir "src\core.ts") (Join-Path $SrcDir "core.ts")
   Copy-Item -Force (Join-Path $ScriptDir "src\runtime.ts") (Join-Path $SrcDir "runtime.ts")
@@ -439,7 +537,7 @@ $wrapper = @(
   "set `"AGENT_GUARD_HOME=$HomeDir`"",
   "set `"AGENT_GUARD_CONFIG=$EtcDir\policy.json`"",
   "set `"AGENT_GUARD_MANIFEST=$EtcDir\manifest.sha256`"",
-  $(if ($CliKind -eq "binary") { "`"%~dp0agent-guard.exe`" %*" } else { "`"$BunPath`" `"$SrcDir\cli.ts`" %*" })
+  $(if ($CliKind -eq "binary") { "`"%~dp0agent-guard-core.exe`" %*" } else { "`"$BunPath`" `"$SrcDir\cli.ts`" %*" })
 ) -join "`r`n"
 Write-Utf8 $BinLink ($wrapper + "`r`n")
 [void]$installedFiles.Add($BinLink)
@@ -499,7 +597,13 @@ function Install-Opencode([string]$proj) {
   $tpl = Get-Content -Raw -Encoding UTF8 $tplPath
   $text = $tpl.Replace("__AGENT_GUARD_RUNTIME__", $runtime)
   if ((Test-Path $dst) -and ((Get-Content -Raw -Encoding UTF8 $dst) -ne $text)) {
-    Copy-Item -Force $dst ($dst + ".bak-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
+    $ts = Get-Date -Format "yyyyMMdd-HHmmss"
+    $bak = "$dst.bak-$ts"
+    $n = 1
+    while (Test-Path -LiteralPath $bak) { $bak = "$dst.bak-$ts-$n"; $n++ }
+    try { Copy-Item -Force -LiteralPath $dst -Destination $bak -ErrorAction Stop }
+    catch { Fail "не удалось сделать backup $dst : $($_.Exception.Message)" }
+    Write-Host "   opencode: backup $bak"
   }
   Write-Utf8 $dst $text
   Write-Host "   opencode: подключён $dst"
