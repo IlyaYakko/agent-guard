@@ -48,6 +48,7 @@ jobs:
           $t = Join-Path $env:RUNNER_TEMP "ag-test"
           if (Test-Path $t) { Remove-Item -Recurse -Force $t }
           New-Item -ItemType Directory -Force "$t\proj\.cursor" | Out-Null
+          New-Item -ItemType Directory -Force "$t\home\.dsh\profiles\web" | Out-Null
           $common = @{
             Scope = "User"; HomeDir = "$t\opt"; EtcDir = "$t\etc"; BinDir = "$t\bin"
             TargetHome = "$t\home"; Project = "$t\proj"; BinaryPath = "dist\agent-guard-windows-x64.exe"
@@ -66,10 +67,15 @@ jobs:
             "$t\home\.gemini\settings.json",
             "$t\bin\agent-guard.cmd",
             "$t\etc\policy.json",
-            "$t\etc\manifest.sha256"
+            "$t\etc\manifest.sha256",
+            "$t\etc\dsh-hooks.json",
+            "$t\home\.dsh\profiles\web\cordis.patch.yml"
           )
           foreach ($f in $must) {
             if (-not (Test-Path $f)) { throw "missing $f" }
+          }
+          if (-not (Select-String -Path "$t\home\.dsh\profiles\web\cordis.patch.yml" -Pattern "dsh-hooks-claude-code" -Quiet)) {
+            throw "dsh bridge not mounted"
           }
           $hook = '{"hook_event_name":"PreToolUse","session_id":"ses_ci","cwd":"C:/work","tool_name":"bash","tool_input":{"command":"Remove-Item -Recurse -Force C:\\\\Windows"}}'
           $out = $hook | & "$t\bin\agent-guard.cmd" hook codex
