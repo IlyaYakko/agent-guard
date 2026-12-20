@@ -93,9 +93,10 @@ cd agent-guard
 .\install.ps1 -Harness codex -Policy policy.windows.example.json
 ```
 
-- по умолчанию `Scope System`: ядро/политика в `C:\ProgramData\agent-guard` с ACL
-  Administrators/SYSTEM (Users — только чтение), обёртка `bin\agent-guard.cmd`;
-  без прав администратора — `-Scope User` (`%LOCALAPPDATA%\agent-guard`);
+- `Scope Auto` (по умолчанию): от имени администратора — `System` (ядро/политика в
+  `C:\ProgramData\agent-guard` с ACL Administrators/SYSTEM, Users — только чтение, обёртка
+  `bin\agent-guard.cmd`), без прав администратора — `User` (`%LOCALAPPDATA%\agent-guard`);
+  явно — `-Scope System|User`;
 - `install.ps1` берёт `dist\agent-guard-windows-x64.exe`, иначе скачивает бинарник из
   GitHub Releases (`latest/download/agent-guard-windows-x64.exe`) и **сверяет его SHA256 с
   `SHA256SUMS` из релиза** (для локального exe можно передать `-Sha256 <hex>`; без него —
@@ -163,6 +164,8 @@ sudo ./install.sh --harness dsh --policy policy.example.json
    Пароль `sudo` вводит человек; если у агента нет root-доступа, он просит человека выполнить команду.
 2. Проверить предпосылки: ОС, `bun` (Linux/macOS; на Windows — `agent-guard.exe` или bun), `git`,
    наличие harness (`codex --version`, `claude --version`, ...), существующие конфиги, права `sudo`/администратора.
+   **Если ты сам работаешь внутри DeepSeek Harness (DSH)** — твой harness `dsh` (см. раздел
+   «DeepSeek Harness (DSH)»): ставь с `--harness dsh` / `-Harness dsh`, профиль по умолчанию `web`.
    Чего-то нет — сказать человеку, что нужно поставить (и спросить разрешение), а не обходить.
 3. Клонировать репозиторий во временный каталог, прочитать README и `install.sh`, выбрать
    политику: `policy.example.json` — пример для homeserver AutoDeploy, поэтому скопировать
