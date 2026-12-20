@@ -33,6 +33,8 @@ jobs:
         run: |
           mkdir -p dist
           bun build --compile src/cli.ts --target=${{ matrix.target }} --outfile dist/${{ matrix.asset }}
+          # bun build под Windows-цель на Linux создаёт файл с mode 000 — upload-artifact падает EACCES
+          chmod 644 dist/${{ matrix.asset }}
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
