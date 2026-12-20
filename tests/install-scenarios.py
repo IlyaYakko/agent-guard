@@ -248,6 +248,46 @@ try:
     open(badp, "w").write("{broken")
     rc, out = run(common(t) + ["--harness", "copilot", "--target-home", home], env)
     check("bad copilot json aborts unchanged", rc != 0 and open(badp).read() == "{broken", out)
+    # ---------- 7. DeepSeek Harness: Claude-hooks bridge + cordis.patch.yml ----------
+    t = f"{BASE}/dsh"
+    home = f"{t}/user"
+    os.makedirs(f"{home}/.dsh/profiles/web")
+    patch = f"{home}/.dsh/profiles/web/cordis.patch.yml"
+    open(patch, "w").write("name: base\n")
+    env = dict(BASE_ENV)
+
+    rc, out = run(["--dry-run", "--home", f"{t}/opt", "--etc", f"{t}/etc", "--bin", f"{t}/bin",
+                   "--harness", "dsh", "--target-home", home], env)
+    check("dry-run dsh ok, nothing written", rc == 0 and "[dry-run]" in out and not os.path.exists(f"{t}/etc/dsh-hooks.json")
+          and open(patch).read() == "name: base\n", out)
+
+    rc, out = run(common(t) + ["--harness", "dsh", "--target-home", home], env)
+    hooks = f"{t}/etc/dsh-hooks.json"
+    check("dsh install ok", rc == 0 and os.path.exists(hooks) and os.path.exists(patch), out)
+    if os.path.exists(hooks):
+        j = json.load(open(hooks))
+        pre = j.get("hooks", {}).get("PreToolUse", [])
+        check("dsh hooks file schema", any(
+            h.get("matcher") and any(H.get("command", "").endswith(" hook claude") for H in h.get("hooks", []))
+            for h in pre
+        ), json.dumps(j))
+        check("dsh hooks file readable (644)", stat.S_IMODE(os.stat(hooks).st_mode) == 0o644, oct(os.stat(hooks).st_mode))
+    if os.path.exists(patch):
+        raw = open(patch).read()
+        check("dsh patch preserves existing + mounts bridge",
+              raw.startswith("name: base\n") and "id: agent-guard-hooks-claude-code" in raw
+              and "@deepseek-ai/dsh-hooks-claude-code" in raw and f"configPath: '{hooks}'" in raw, raw)
+        rc2, out2 = run(common(t) + ["--harness", "dsh", "--target-home", home], env)
+        check("dsh rerun idempotent", rc2 == 0 and open(patch).read() == raw and "мост уже настроен" in out2, out2)
+
+    # DSH profile отсутствует: hooks-файл создаётся, патч не трогается, предупреждение
+    t2 = f"{BASE}/dsh_noprofile"
+    home2 = f"{t2}/user"
+    os.makedirs(home2)
+    rc, out = run(common(t2) + ["--harness", "dsh", "--target-home", home2], env)
+    check("dsh no profile warns and still makes hooks file",
+          rc == 0 and os.path.exists(f"{t2}/etc/dsh-hooks.json") and "профиль" in out and "не найден" in out, out)
+
 finally:
     shutil.rmtree(BASE, ignore_errors=True)
 

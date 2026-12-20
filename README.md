@@ -1,16 +1,17 @@
 # agent-guard — детерминированный контроль действий LLM-агента
 
 > **Версии:** `v0.1.0` (тег `v0.1.0-linux-only`) — **Linux only (WSL)**, исходная проверенная версия.
-> `v0.2.0` (тег `v0.2.0`) — **Linux + macOS + нативный Windows без WSL** (`install.sh` / `install.ps1`,
-> `policy.windows.example.json`), адаптеры для топ-5 harness (Claude Code, Codex, GitHub Copilot CLI,
-> Cursor, Gemini CLI, OpenCode). К релизу приложены self-contained бинарники; Linux/macOS-тесты и
-> Windows CI smoke зелёные; живой прогон на Windows ожидается.
+> `v0.2.1` (тег `v0.2.1`) — **Linux + macOS + нативный Windows без WSL** (`install.sh` / `install.ps1`,
+> `policy.windows.example.json`), адаптеры для Claude Code, Codex, GitHub Copilot CLI, Cursor,
+> Gemini CLI, OpenCode и **DeepSeek Harness (через штатный Claude-hooks bridge)**. К релизу приложены
+> self-contained бинарники и `SHA256SUMS`; Linux/macOS-тесты и Windows CI smoke зелёные; живой прогон
+> на Windows/DSH ожидается.
 
 Репозиторий: <https://github.com/IlyaYakko/agent-guard> (MIT; public).
 
 `agent-guard` перехватывает вызовы инструментов LLM-агента (shell, запись и чтение
 файлов) и принимает решение по явной JSON-политике: **BLOCK** (запрет), **SOFT**
-(отказ до осознанного подтверждения), **ALLOW**. В контуре решения нет языковой
+(пауза с вопросами; повтор — после одноразового ack агента, это **не** подтверждение человеком), **ALLOW**. В контуре решения нет языковой
 модели — только чистый код. Ядро (`src/core.ts`, `src/runtime.ts`) не привязано
 к harness и к конкретной машине: правила, пути секретов и каталоги установки задаются
 политикой и установщиком.
@@ -22,7 +23,12 @@
 - **GitHub Copilot CLI** — `preToolUse` в `~/.copilot/hooks/agent-guard.json` (Windows: `%USERPROFILE%\.copilot\hooks\agent-guard.json`);
 - **Cursor** — `preToolUse` в `.cursor/hooks.json` (проект) или `~/.cursor/hooks.json`;
 - **Gemini CLI** — `BeforeTool` в `~/.gemini/settings.json`;
-- любой другой harness — через `agent-guard hook <harness>` (JSON PreToolUse/BeforeTool со stdin).
+- **DeepSeek Harness (DSH)** — штатный Hooks Bridge `@deepseek-ai/dsh-hooks-claude-code` поверх нашего
+  Claude-формата (`<etc>/dsh-hooks.json` + запись в `~/.dsh/profiles/<profile>/cordis.patch.yml`;
+  установщик: `--harness dsh` / `-Harness dsh`);
+- **другой harness** — только при наличии Claude/Codex-совместимого hooks bridge (вызывать
+  `agent-guard hook claude` или `hook codex`) либо отдельного адаптера; универсального
+  `agent-guard hook <любой>` нет — неизвестный harness завершается ошибкой.
 
 ## 🎯 Что защищает, а что нет (честные границы)
 
@@ -91,7 +97,9 @@ cd agent-guard
   Administrators/SYSTEM (Users — только чтение), обёртка `bin\agent-guard.cmd`;
   без прав администратора — `-Scope User` (`%LOCALAPPDATA%\agent-guard`);
 - `install.ps1` берёт `dist\agent-guard-windows-x64.exe`, иначе скачивает бинарник из
-  GitHub Releases (`latest/download/agent-guard-windows-x64.exe`), иначе `bun` + `src`;
+  GitHub Releases (`latest/download/agent-guard-windows-x64.exe`) и **сверяет его SHA256 с
+  `SHA256SUMS` из релиза** (для локального exe можно передать `-Sha256 <hex>`; без него —
+  предупреждение), иначе `bun` + `src`;
 - хуки пишутся в `%USERPROFILE%\.codex\hooks.json`, `%USERPROFILE%\.claude\settings.json` и т.д.;
   для Cursor — в `.cursor\hooks.json` проекта, если есть `.cursor`.
 
@@ -102,12 +110,37 @@ cd agent-guard
 - **Cursor** — `cursor` (`.cursor/hooks.json` проекта или `~/.cursor/hooks.json`);
 - **Gemini CLI** — `gemini` (`~/.gemini/settings.json`);
 - **OpenCode** — `opencode --project DIR` (нужен `DIR/.opencode`);
+- **DeepSeek Harness** — `dsh` (Claude-hooks bridge; профиль по умолчанию `web`, другой —
+  `--dsh-profile NAME` / `-DshProfile NAME`; нужен каталог `~/.dsh/profiles/<profile>`);
 - `auto` — ставит адаптеры для найденных harness (по каталогам `~/.claude`, `~/.codex`,
-  `~/.copilot`, `~/.cursor`/`.cursor`, `~/.gemini`, `.opencode` или бинарям в PATH);
+  `~/.copilot`, `~/.cursor`/`.cursor`, `~/.gemini`, `.opencode`, `~/.dsh/profiles/<profile>` или бинарям в PATH);
 - `none` — только ядро/CLI/политика, без адаптеров;
-- `all` — все адаптеры (opencode — если есть `.opencode`).
+- `all` — все адаптеры (opencode — если есть `.opencode`; dsh — если есть профиль DSH).
 - В Windows-политике правила под PowerShell/cmd: `Remove-Item -Recurse`, `format`, `diskpart`,
   `bcdedit`, `Set-MpPreference -Disable*`, `Restart-Computer -Force`, SAM/реестр и т.п.
+
+### DeepSeek Harness (DSH)
+
+У DSH штатный Hooks Bridge `@deepseek-ai/dsh-hooks-claude-code` подключает Claude-совместимые
+`hooks.json` к `tools/pre-execute`; отдельного нативного плагина agent-guard пока нет — используется
+этот мост (он передаёт payload Claude-формата, наш `hook claude` отвечает `permissionDecision: deny`).
+
+```bash
+# Linux/macOS: профиль по умолчанию ~/.dsh/profiles/web
+sudo ./install.sh --harness dsh --policy policy.example.json
+# Windows (нужны установленный DSH и профиль, например web)
+.\install.ps1 -Harness dsh -Policy policy.windows.example.json
+```
+
+Что делает установщик:
+1. создаёт Claude-формат `<etc>/dsh-hooks.json` (`PreToolUse` → `<bin> hook claude`);
+2. монтирует `@deepseek-ai/dsh-hooks-claude-code` с `configPath` на этот файл в
+   `~/.dsh/profiles/<profile>/cordis.patch.yml` (блок с маркерами `agent-guard`, бэкап, идемпотентно;
+   если каталог профиля не найден — hooks-файл создаётся, а про монтаж печатается предупреждение);
+3. перезапусти DSH; проверка — `dsh web --dump-config | grep agent-guard` и события `hook/*` в сессии.
+   Если профиль называется не `web`, передай `--dsh-profile NAME` / `-DshProfile NAME`.
+   DSH и его sandbox/approval не заменяются: guard — дополнительный слой для инструментов,
+   проходящих через `tools/pre-execute`.
 
 Установщик (Linux/macOS; на Windows — аналогично в `C:\ProgramData\agent-guard`):
 1. кладёт ядро в `/opt/agent-guard` (root:root, только чтение агентом);
@@ -213,7 +246,8 @@ JSON-файл, читается на каждом вызове:
   `{ "srcDir": "...", "destDir": "...", "mode": "640", "owner": "root", "group": "...", "sudo": true }`
   (разрешается только `[sudo -n] install ... <srcDir/file> <destDir/file>` и `-t <destDir>`;
   симлинк-источник/цель и выход за каталоги отклоняются);
-- `mode`: `enforce` (по умолчанию) или `log` (только журнал);
+- `mode`: `enforce` (по умолчанию, если поле отсутствует) или `log` (только журнал);
+  неизвестное значение — ошибка `validate`/компиляции, а не тихий переход в `log`;
 - `ack`: `enabled`, `windowMinutes` (окно токена), `minWhyChars` (минимальная длина объяснения).
 
 > `policy.example.json` — рабочий **пример** для homeserver AutoDeploy (`/srv/autodeploy`,
@@ -236,7 +270,11 @@ sudo agent-guard policy-set my-policy.json
 ## Подтверждение SOFT (ack)
 
 После SOFT-отказа команда не выполнена; агент получает вопросы, безопасную
-альтернативу и токен. Повтор возможен только после явного подтверждения:
+альтернативу и токен. Повтор возможен только после явного `ack`:
+
+⚠️ **Это не подтверждение человеком:** токен и причину оформляет сам агент, поэтому SOFT — пауза
+для осознанного решения модели, а не human gate. Человеческий контроль — только у смены политики
+(`confirm.conf` / `policy-set`) и внешних механизмов harness.
 
 ```bash
 agent-guard ack --session <session_id> <token> "почему это безопасно (>=20 символов)"
@@ -372,8 +410,13 @@ python3 tests/install-scenarios.py  # install.sh: codex/claude/copilot/cursor/ge
 Release-сборка бинарников (`agent-guard-linux-x64`, `linux-arm64`, `darwin-x64`,
 `darwin-arm64`, `windows-x64.exe`) — `.github/workflows/release.yml` (по тегу `v*`).
 
-## Статус v0.2.0 (20.12.2026)
+## Статус v0.2.1 (20.12.2026)
 
+- **v0.2.1:** исправлен `mode` — отсутствие поля = `enforce` (как README), неизвестное значение =
+  ошибка `validate` (раньше молча `log`); README про «любой harness» исправлен, явно сказано, что
+  SOFT-ack — не подтверждение человеком; добавлен **DeepSeek Harness** (`--harness dsh` /
+  `-Harness dsh`: Claude-hooks bridge `@deepseek-ai/dsh-hooks-claude-code` + `cordis.patch.yml`);
+  в релиз добавлен `SHA256SUMS`, `install.ps1` проверяет хеш скачанного Windows exe (и `-Sha256`).
 - **Релиз `v0.2.0` (20.12.2026):** к GitHub Release приложены бинарники `agent-guard-linux-x64`,
   `agent-guard-linux-arm64`, `agent-guard-darwin-x64`, `agent-guard-darwin-arm64`,
   `agent-guard-windows-x64.exe`; `install.ps1` скачивает Windows exe из `releases/latest`.

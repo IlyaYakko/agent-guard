@@ -2,7 +2,7 @@
 /**
  * agent-guard CLI.
  *
- *   agent-guard hook claude|codex      — PreToolUse-хук: JSON со stdin → решение
+ *   agent-guard hook claude|codex|...  — PreToolUse-хук: JSON со stdin → решение
  *   agent-guard ack [--session ID] <token> "<почему>"
  *   agent-guard verify                 — проверка целостности по root-манифесту
  *   agent-guard status                 — пути, политика, манифест
@@ -21,9 +21,9 @@ import {
   loadCompiledPolicy, patchTargets, verifyIntegrity, verifySummary, writeAck, type GuardPaths, type Outcome,
 } from "./runtime"
 import { compilePolicy, inspectCmd, inspectFile, inspectRead, isSafeSecretInstall, pickFilePath, asString } from "./core"
-import { mergeHooksCli } from "./merge"
+import { mergeHooksCli, mergeDshPatchCli } from "./merge"
 
-const VERSION = "0.2.0"
+const VERSION = "0.2.1"
 
 function out(s: string) { process.stdout.write(s.endsWith("\n") ? s : s + "\n") }
 function err(s: string) { process.stderr.write(s.endsWith("\n") ? s : s + "\n") }
@@ -226,6 +226,15 @@ function runSelftest(): number {
     ],
   })
   let fail = 0
+  // mode: отсутствие → enforce (как в README), неизвестное значение → ошибка validate
+  try {
+    const cm = compilePolicy({})
+    if (cm.mode !== "enforce") { fail++; out(`FAIL mode по умолчанию: ${cm.mode}, ждали enforce`) }
+  } catch (e: any) { fail++; out(`FAIL mode отсутствует → ошибка компиляции: ${e?.message ?? e}`) }
+  try {
+    compilePolicy({ mode: "enfroce" } as any)
+    fail++; out("FAIL mode: неизвестное значение не отклонено")
+  } catch { /* ok */ }
   const checks: Array<[string, "allow" | "soft" | "block", string | undefined]> = [
     ["rm -rf /", "block", "rm-root"],
     ["sudo rm -r -f /srv/data", "block", "rm-separated"],
@@ -420,6 +429,18 @@ switch (cmd) {
     }
     if (!kind || !file || !bin) { err("usage: agent-guard merge-hooks <claude|codex|copilot|cursor|gemini> <file> --bin <path> [--dry-run]"); process.exit(2) }
     process.exit(mergeHooksCli(kind, file, bin, dry))
+    break
+  }
+  case "merge-dsh-hooks": {
+    const [patchFile, ...rest] = args
+    let hooks = ""
+    let dry = false
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === "--hooks" && rest[i + 1]) hooks = rest[++i]
+      else if (rest[i] === "--dry-run") dry = true
+    }
+    if (!patchFile || !hooks) { err("usage: agent-guard merge-dsh-hooks <cordis.patch.yml> --hooks <dsh-hooks.json> [--dry-run]"); process.exit(2) }
+    process.exit(mergeDshPatchCli(patchFile, hooks, dry))
     break
   }
   case "ack": cmdAck(args); break

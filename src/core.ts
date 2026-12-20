@@ -543,9 +543,12 @@ export function compilePolicy(raw: Policy): CompiledPolicy {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("политика должна быть JSON-объектом")
   const secretDirs = raw.secretDirs ?? []
   if (!Array.isArray(secretDirs)) throw new Error("secretDirs должен быть массивом путей")
+  // mode: отсутствие — enforce (как в README), опечатка/мусор — ошибка validate, не тихий log.
+  const mode: "log" | "enforce" = (raw.mode === undefined || raw.mode === null) ? "enforce" : raw.mode
+  if (mode !== "enforce" && mode !== "log") throw new Error(`mode: ${JSON.stringify(raw.mode)} (ожидается "enforce" или "log")`)
   return {
     raw,
-    mode: raw.mode === "enforce" ? "enforce" : "log",
+    mode,
     allow: (raw.allowCommands ?? []).map((p) => new RegExp(`^(?:${p})$`, "i")),
     block: compileRules(raw.block),
     soft: compileRules(raw.soft),

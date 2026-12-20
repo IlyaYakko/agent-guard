@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # install.sh — установка agent-guard на Linux и macOS (нативный Windows — install.ps1).
 # Root-owned ядро + политика + адаптеры harness (Claude Code, Codex CLI, GitHub Copilot CLI,
-# Cursor, Gemini CLI, OpenCode). Требования: bash, bun >= 1.1; python3/realpath не нужны.
+# Cursor, Gemini CLI, OpenCode, DeepSeek Harness через Claude-hooks bridge). Требования: bash,
+# bun >= 1.1; python3/realpath не нужны.
 #
-#   sudo ./install.sh [--harness auto|opencode|claude|codex|copilot|cursor|gemini|all|none]
-#                     [--project DIR] [--policy FILE] [--confirm-cmd 'CMD']
+#   sudo ./install.sh [--harness auto|opencode|claude|codex|copilot|cursor|gemini|dsh|all|none]
+#                     [--project DIR] [--policy FILE] [--confirm-cmd 'CMD'] [--dsh-profile web]
 #                     [--home DIR] [--etc DIR] [--bin DIR] [--target-home DIR] [--no-root]
 #   ./install.sh --dry-run ...   показать план БЕЗ изменений (перед согласием человека)
 #
@@ -28,6 +29,7 @@ HARNESS="auto"
 PROJECT="$PWD"
 CONFIRM_CMD=""
 TARGET_HOME=""
+DSH_PROFILE="web"
 NO_ROOT=0
 DRY_RUN=0
 
@@ -41,6 +43,7 @@ while [ $# -gt 0 ]; do
     --etc) ETC_DIR="${2:?}"; shift 2 ;;
     --bin) BIN_DIR="${2:?}"; shift 2 ;;
     --target-home) TARGET_HOME="${2:?}"; shift 2 ;;
+    --dsh-profile) DSH_PROFILE="${2:?}"; shift 2 ;;
     --no-root) NO_ROOT=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
@@ -134,6 +137,27 @@ cursor_file() {
   if [ -d "$PROJECT/.cursor" ]; then echo "$PROJECT/.cursor/hooks.json"; else echo "$TARGET_HOME/.cursor/hooks.json"; fi
 }
 
+dsh_profile_dir() { echo "$TARGET_HOME/.dsh/profiles/$DSH_PROFILE"; }
+dsh_patch_file() { echo "$(dsh_profile_dir)/cordis.patch.yml"; }
+merge_dsh_patch() {
+  local patch="$1" hooks="$2" dry="$3"
+  if [ "$dry" = 1 ]; then
+    "$BUN_BIN" "$SRC_DIR/src/cli.ts" merge-dsh-hooks "$patch" --hooks "$hooks" --dry-run
+  else
+    "$BUN_BIN" "$SRC_DIR/src/cli.ts" merge-dsh-hooks "$patch" --hooks "$hooks"
+  fi
+}
+plan_dsh() {
+  local hooks_file="$ETC_DIR/dsh-hooks.json" pdir patch
+  pdir="$(dsh_profile_dir)"; patch="$(dsh_patch_file)"
+  merge_hooks claude "$hooks_file" 1
+  if [ -d "$pdir" ]; then
+    merge_dsh_patch "$patch" "$hooks_file" 1
+  else
+    echo "   dsh: профиль $pdir не найден — мост не будет подключён (запусти DSH или укажи --dsh-profile)"
+  fi
+}
+
 # Предпросмотр: ничего не пишем; удобно показать человеку план и получить «да».
 if [ "$DRY_RUN" = 1 ]; then
   echo "== agent-guard dry-run (изменения НЕ вносятся): $PREFIX (etc $ETC_DIR, bin $BIN_DIR); ОС $OS_NAME"
@@ -158,6 +182,7 @@ if [ "$DRY_RUN" = 1 ]; then
     copilot) merge_hooks copilot "$TARGET_HOME/.copilot/hooks/agent-guard.json" 1; did=1 ;;
     cursor)  merge_hooks cursor "$(cursor_file)" 1; did=1 ;;
     gemini)  merge_hooks gemini "$TARGET_HOME/.gemini/settings.json" 1; did=1 ;;
+    dsh)     plan_dsh; did=1 ;;
     all)
       if [ -d "$PROJECT/.opencode" ]; then
         echo "   opencode: будет записан $PROJECT/.opencode/plugins/agent-guard.ts"; did=1
@@ -169,6 +194,7 @@ if [ "$DRY_RUN" = 1 ]; then
       merge_hooks copilot "$TARGET_HOME/.copilot/hooks/agent-guard.json" 1; did=1
       merge_hooks cursor "$(cursor_file)" 1; did=1
       merge_hooks gemini "$TARGET_HOME/.gemini/settings.json" 1; did=1
+      plan_dsh; did=1
       ;;
     auto)
       if [ -d "$PROJECT/.opencode" ]; then
@@ -189,11 +215,14 @@ if [ "$DRY_RUN" = 1 ]; then
       if [ -d "$TARGET_HOME/.gemini" ] || command -v gemini >/dev/null 2>&1 || command -v gemini-cli >/dev/null 2>&1; then
         merge_hooks gemini "$TARGET_HOME/.gemini/settings.json" 1; did=1
       fi
+      if [ -d "$(dsh_profile_dir)" ]; then
+        plan_dsh; did=1
+      fi
       ;;
     none) echo "   адаптеры не устанавливаются (--harness none)"; did=1 ;;
     *) echo "неизвестный harness: $HARNESS" >&2; exit 2 ;;
   esac
-  [ "$did" = 1 ] || echo "   адаптеры не обнаружены: укажи --harness opencode|claude|codex|copilot|cursor|gemini|all"
+  [ "$did" = 1 ] || echo "   адаптеры не обнаружены: укажи --harness opencode|claude|codex|copilot|cursor|gemini|dsh|all"
   echo "== dry-run завершён: покажи план человеку, получи согласие и запусти без --dry-run"
   exit 0
 fi
@@ -299,6 +328,21 @@ install_json_hook() {
   return 0
 }
 
+install_dsh() {
+  local hooks_file="$ETC_DIR/dsh-hooks.json" pdir patch
+  pdir="$(dsh_profile_dir)"; patch="$(dsh_patch_file)"
+  merge_hooks claude "$hooks_file" 0 || return 1
+  chmod 644 "$hooks_file" 2>/dev/null || true
+  echo "   dsh: hooks-файл $hooks_file (Claude-формат, PreToolUse → hook claude)"
+  if [ -d "$pdir" ]; then
+    merge_dsh_patch "$patch" "$hooks_file" 0 || return 1
+    fix_owner "$patch" 2>/dev/null || true
+  else
+    echo "   dsh: профиль $pdir не найден — мост не подключён (запусти DSH или укажи --dsh-profile)"
+  fi
+  return 0
+}
+
 did=0
 case "$HARNESS" in
   opencode) install_opencode "$PROJECT"; did=1 ;;
@@ -307,6 +351,7 @@ case "$HARNESS" in
   copilot)  install_json_hook copilot "$TARGET_HOME/.copilot/hooks/agent-guard.json"; did=1 ;;
   cursor)   install_json_hook cursor "$(cursor_file)"; did=1 ;;
   gemini)   install_json_hook gemini "$TARGET_HOME/.gemini/settings.json"; did=1 ;;
+  dsh)      install_dsh; did=1 ;;
   all)
     if [ -d "$PROJECT/.opencode" ]; then install_opencode "$PROJECT"; did=1; else echo "   opencode: нет $PROJECT/.opencode — пропуск"; fi
     install_json_hook claude "$TARGET_HOME/.claude/settings.json"; did=1
@@ -314,6 +359,7 @@ case "$HARNESS" in
     install_json_hook copilot "$TARGET_HOME/.copilot/hooks/agent-guard.json"; did=1
     install_json_hook cursor "$(cursor_file)"; did=1
     install_json_hook gemini "$TARGET_HOME/.gemini/settings.json"; did=1
+    install_dsh; did=1
     ;;
   auto)
     if [ -d "$PROJECT/.opencode" ]; then install_opencode "$PROJECT"; did=1; fi
@@ -322,11 +368,12 @@ case "$HARNESS" in
     if [ -d "$TARGET_HOME/.copilot" ] || command -v copilot >/dev/null 2>&1; then install_json_hook copilot "$TARGET_HOME/.copilot/hooks/agent-guard.json"; did=1; fi
     if [ -d "$PROJECT/.cursor" ] || [ -d "$TARGET_HOME/.cursor" ] || command -v cursor >/dev/null 2>&1; then install_json_hook cursor "$(cursor_file)"; did=1; fi
     if [ -d "$TARGET_HOME/.gemini" ] || command -v gemini >/dev/null 2>&1 || command -v gemini-cli >/dev/null 2>&1; then install_json_hook gemini "$TARGET_HOME/.gemini/settings.json"; did=1; fi
+    if [ -d "$(dsh_profile_dir)" ]; then install_dsh; did=1; fi
     ;;
   none) did=1; echo "   адаптеры не устанавливаются (--harness none)" ;;
   *) echo "неизвестный harness: $HARNESS" >&2; exit 2 ;;
 esac
-[ "$did" = 1 ] || echo "   адаптеры не установлены: укажи --harness opencode|claude|codex|copilot|cursor|gemini|all (для opencode — --project DIR с .opencode)"
+[ "$did" = 1 ] || echo "   адаптеры не установлены: укажи --harness opencode|claude|codex|copilot|cursor|gemini|dsh|all (для opencode — --project DIR с .opencode)"
 
 # 6. Проверка
 export AGENT_GUARD_HOME="$PREFIX" AGENT_GUARD_CONFIG="$ETC_DIR/policy.json" AGENT_GUARD_MANIFEST="$MANIFEST"

@@ -51,6 +51,7 @@ jobs:
           $common = @{
             Scope = "User"; HomeDir = "$t\opt"; EtcDir = "$t\etc"; BinDir = "$t\bin"
             TargetHome = "$t\home"; Project = "$t\proj"; BinaryPath = "dist\agent-guard-windows-x64.exe"
+            Sha256 = (Get-FileHash -Algorithm SHA256 -Path "dist\agent-guard-windows-x64.exe").Hash.ToLower()
             Policy = "policy.windows.example.json"
           }
           & .\install.ps1 @common -DryRun -Harness codex

@@ -1,24 +1,27 @@
 ﻿# install.ps1 — нативная установка agent-guard на Windows (PowerShell 5.1+),
 # без WSL. Ядро/политика — в ProgramData (Administrators/SYSTEM, Users только чтение)
 # или в LOCALAPPDATA (-Scope User). Адаптеры: Claude Code, Codex CLI, GitHub Copilot CLI,
-# Cursor, Gemini CLI, OpenCode.
+# Cursor, Gemini CLI, OpenCode, DeepSeek Harness (через Claude-hooks bridge).
 #
-#   .\install.ps1 [-Harness auto|opencode|claude|codex|copilot|cursor|gemini|all|none]
-#                 [-Project DIR] [-Policy FILE] [-ConfirmCmd 'CMD']
+#   .\install.ps1 [-Harness auto|opencode|claude|codex|copilot|cursor|gemini|dsh|all|none]
+#                 [-Project DIR] [-Policy FILE] [-ConfirmCmd 'CMD'] [-DshProfile web]
 #                 [-HomeDir DIR] [-EtcDir DIR] [-BinDir DIR] [-TargetHome DIR]
-#                 [-Scope Auto|System|User] [-BinaryPath FILE] [-DryRun] [-NoRoot]
+#                 [-Scope Auto|System|User] [-BinaryPath FILE] [-Sha256 HEX] [-DryRun] [-NoRoot]
 #
 #   -DryRun — только план, ничего не меняет.
 #   -BinaryPath — локальный agent-guard.exe; иначе берётся dist\agent-guard-windows-x64.exe,
-#                 релиз GitHub (latest/download/agent-guard-windows-x64.exe) или bun + src.
+#                 релиз GitHub (latest/download/agent-guard-windows-x64.exe, SHA256 сверяется
+#                 с SHA256SUMS из релиза) или bun + src.
+#   -Sha256 — ожидаемый SHA256 локального exe (для скачанного проверяется автоматически).
 
 [CmdletBinding()]
 param(
-  [ValidateSet("auto","opencode","claude","codex","copilot","cursor","gemini","all","none")]
+  [ValidateSet("auto","opencode","claude","codex","copilot","cursor","gemini","dsh","all","none")]
   [string]$Harness = "auto",
   [string]$Project = (Get-Location).Path,
   [string]$Policy = "",
   [string]$ConfirmCmd = "",
+  [string]$DshProfile = "web",
   [string]$HomeDir = "",
   [string]$EtcDir = "",
   [string]$BinDir = "",
@@ -26,6 +29,7 @@ param(
   [ValidateSet("Auto","System","User")]
   [string]$Scope = "Auto",
   [string]$BinaryPath = "",
+  [string]$Sha256 = "",
   [switch]$DryRun,
   [switch]$NoRoot
 )
@@ -90,6 +94,9 @@ $BinLink = Join-Path $BinDir "agent-guard.cmd"
 $ExeDest = Join-Path $BinDir "agent-guard.exe"
 $PolicyDest = Join-Path $EtcDir "policy.json"
 $ManifestDest = Join-Path $EtcDir "manifest.sha256"
+$DshHooksFile = Join-Path $EtcDir "dsh-hooks.json"
+$DshProfileDir = Join-Path $TargetHome (".dsh\profiles\" + $DshProfile)
+$DshPatchFile = Join-Path $DshProfileDir "cordis.patch.yml"
 
 # --- 1. Политика ---
 $PolicyExplicit = $false
@@ -115,6 +122,7 @@ $CliKind = ""
 $CliPath = ""
 $BunPath = ""
 $ExeSource = ""
+$DownloadedExe = $false
 if ($BinaryPath) {
   if (-not (Test-Path $BinaryPath)) { Fail "нет файла -BinaryPath: $BinaryPath" }
   $ExeSource = Resolve-FullPath $BinaryPath
@@ -131,6 +139,7 @@ if ($BinaryPath) {
     $tmpExe = Join-Path $env:TEMP ("agent-guard-windows-x64-" + [guid]::NewGuid().ToString("N") + ".exe")
     if (Download-File "https://github.com/IlyaYakko/agent-guard/releases/latest/download/agent-guard-windows-x64.exe" $tmpExe) {
       $ExeSource = $tmpExe
+      $DownloadedExe = $true
       [void]$TempFiles.Add($tmpExe)
     }
   }
@@ -144,6 +153,36 @@ if ($BinaryPath) {
     } else {
       Fail "Нет agent-guard.exe (релиз/dist) и нет bun+src. Скачай релиз или установи bun (https://bun.sh) и запусти из репозитория."
     }
+  }
+}
+
+# Проверка SHA256 exe: скачанный из релиза — обязательно по SHA256SUMS; локальный — по -Sha256 или WARN.
+if ($ExeSource) {
+  $ExpectedHash = ""
+  if ($Sha256) { $ExpectedHash = $Sha256.Trim().ToLower() }
+  elseif ($DownloadedExe) {
+    $tmpSums = Join-Path $env:TEMP ("agent-guard-sha256sums-" + [guid]::NewGuid().ToString("N") + ".txt")
+    if (Download-File "https://github.com/IlyaYakko/agent-guard/releases/latest/download/SHA256SUMS" $tmpSums) {
+      [void]$TempFiles.Add($tmpSums)
+      foreach ($line in (Get-Content -Encoding UTF8 $tmpSums)) {
+        $parts = ($line.Trim() -split '\s+', 2)
+        if ($parts.Count -eq 2 -and $parts[1].TrimStart('*') -ieq "agent-guard-windows-x64.exe") {
+          $ExpectedHash = $parts[0].Trim().ToLower()
+          break
+        }
+      }
+    }
+  }
+  if ($ExpectedHash) {
+    $ActualHash = Sha256File $ExeSource
+    if ($ActualHash -ne $ExpectedHash) {
+      Fail "SHA256 не совпал для $ExeSource (ожидался $ExpectedHash, получен $ActualHash)"
+    }
+    Write-Host "   SHA256 exe проверен: $ExpectedHash"
+  } elseif ($DownloadedExe) {
+    Fail "Не удалось получить SHA256SUMS для скачанного agent-guard-windows-x64.exe — установка остановлена."
+  } else {
+    Write-Host "   WARN: локальный exe без -Sha256 — хеш не проверен"
   }
 }
 
@@ -180,6 +219,7 @@ function Get-Targets {
   if ($Harness -eq "all") {
     if (Test-Path (Join-Path $Project ".opencode")) { [void]$list.Add("opencode") } else { Write-Host "   opencode: нет $Project\.opencode — пропуск" }
     foreach ($n in $AllNames) { [void]$list.Add($n) }
+    if (Test-Path $DshProfileDir) { [void]$list.Add("dsh") } else { Write-Host "   dsh: профиль $DshProfileDir не найден — пропуск" }
     return $list
   }
   if ($Harness -ne "auto") {
@@ -192,6 +232,7 @@ function Get-Targets {
   if ((Test-Path (Join-Path $TargetHome ".copilot")) -or (Get-Command copilot -ErrorAction SilentlyContinue)) { [void]$list.Add("copilot") }
   if ((Test-Path (Join-Path $Project ".cursor")) -or (Test-Path (Join-Path $TargetHome ".cursor")) -or (Get-Command cursor -ErrorAction SilentlyContinue)) { [void]$list.Add("cursor") }
   if ((Test-Path (Join-Path $TargetHome ".gemini")) -or (Get-Command gemini -ErrorAction SilentlyContinue) -or (Get-Command gemini-cli -ErrorAction SilentlyContinue)) { [void]$list.Add("gemini") }
+  if (Test-Path $DshProfileDir) { [void]$list.Add("dsh") }
   return $list
 }
 $Targets = Get-Targets
@@ -206,6 +247,17 @@ if ($DryRun) {
   }
   if ($ConfirmCmd) { Write-Host "   confirm_cmd: $ConfirmCmd" }
   foreach ($name in $Targets) {
+    if ($name -eq "dsh") {
+      try { Invoke-Cli @("merge-hooks", "claude", $DshHooksFile, "--bin", $BinLink, "--dry-run") | Out-Null } catch { }
+      if ($LASTEXITCODE -ne 0) { Fail "merge-hooks --dry-run не прошёл для dsh" }
+      if (Test-Path $DshProfileDir) {
+        try { Invoke-Cli @("merge-dsh-hooks", $DshPatchFile, "--hooks", $DshHooksFile, "--dry-run") | Out-Null } catch { }
+        if ($LASTEXITCODE -ne 0) { Fail "merge-dsh-hooks --dry-run не прошёл для dsh" }
+      } else {
+        Write-Host "   dsh: профиль $DshProfileDir не найден — мост не будет подключён (запусти DSH или укажи -DshProfile)"
+      }
+      continue
+    }
     if ($name -eq "opencode") {
       if (Test-Path (Join-Path $Project ".opencode")) { Write-Host "   opencode: будет записан $(Join-Path $Project '.opencode\plugins\agent-guard.ts')" }
       else { Write-Host "   opencode: нет $Project\.opencode — пропуск" }
@@ -216,7 +268,7 @@ if ($DryRun) {
     catch { }
     if ($LASTEXITCODE -ne 0) { Fail "merge-hooks --dry-run не прошёл для $name" }
   }
-  if ($Targets.Count -eq 0) { Write-Host "   адаптеры не обнаружены: укажи -Harness opencode|claude|codex|copilot|cursor|gemini|all" }
+  if ($Targets.Count -eq 0) { Write-Host "   адаптеры не обнаружены: укажи -Harness opencode|claude|codex|copilot|cursor|gemini|dsh|all" }
   Write-Host "== dry-run завершён: покажи план человеку и запусти без -DryRun"
   foreach ($t in $TempFiles) { try { Remove-Item -Force $t -ErrorAction SilentlyContinue } catch { } }
   exit 0
@@ -355,6 +407,18 @@ function Install-Opencode([string]$proj) {
 }
 
 foreach ($name in $Targets) {
+  if ($name -eq "dsh") {
+    try { Invoke-Cli @("merge-hooks", "claude", $DshHooksFile, "--bin", $BinLink) | Out-Null } catch { }
+    if ($LASTEXITCODE -ne 0) { Fail "не удалось создать $DshHooksFile" }
+    Write-Host "   dsh: hooks-файл $DshHooksFile (Claude-формат, PreToolUse → hook claude)"
+    if (Test-Path $DshProfileDir) {
+      try { Invoke-Cli @("merge-dsh-hooks", $DshPatchFile, "--hooks", $DshHooksFile) | Out-Null } catch { }
+      if ($LASTEXITCODE -ne 0) { Fail "не удалось настроить мост DSH в $DshPatchFile" }
+    } else {
+      Write-Host "   dsh: профиль $DshProfileDir не найден — мост не подключён (запусти DSH или укажи -DshProfile)"
+    }
+    continue
+  }
   if ($name -eq "opencode") { Install-Opencode $Project; continue }
   $file = @(Get-HarnessFiles $name) | Select-Object -First 1
   if (-not $file) { Fail "неизвестный harness: $name" }
@@ -364,7 +428,7 @@ foreach ($name in $Targets) {
   if ($LASTEXITCODE -ne 0) { Fail "не удалось настроить хук $name ($file)" }
 }
 if ($Targets.Count -eq 0) {
-  Write-Host "   адаптеры не установлены: укажи -Harness opencode|claude|codex|copilot|cursor|gemini|all"
+  Write-Host "   адаптеры не установлены: укажи -Harness opencode|claude|codex|copilot|cursor|gemini|dsh|all"
 }
 
 # --- 8. PATH (добавляем BinDir в пользовательский PATH, если ещё нет) ---

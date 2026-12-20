@@ -280,3 +280,76 @@ export function mergeHooksCli(kind: string, filePath: string, binLink: string, d
     return 2
   }
 }
+
+// --- DeepSeek Harness: монтаж штатного Claude-hooks bridge в cordis.patch.yml ---
+
+const DSH_BEGIN = "# >>> agent-guard dsh-hooks-claude-code >>>"
+const DSH_END = "# <<< agent-guard dsh-hooks-claude-code <<<"
+
+function yamlSingleQuote(s: string): string {
+  return `'${s.replace(/'/g, "''")}'`
+}
+
+export function mergeDshPatchFile(patchFile: string, hooksPath: string, opts: { dryRun?: boolean } = {}): MergeOutcome {
+  const dry = !!opts.dryRun
+  const block = [
+    DSH_BEGIN,
+    "- insert:",
+    "    - id: agent-guard-hooks-claude-code",
+    "      name: '@deepseek-ai/dsh-hooks-claude-code'",
+    "      config:",
+    `        configPath: ${yamlSingleQuote(hooksPath)}`,
+    DSH_END,
+  ].join("\n")
+  const exists = existsSync(patchFile)
+  let raw = ""
+  if (exists) {
+    try { raw = readFileSync(patchFile, "utf-8") } catch (e: any) { throw new Error(`не удалось прочитать ${patchFile}: ${e?.message ?? e}`) }
+  }
+  const b = raw.indexOf(DSH_BEGIN)
+  const e = b >= 0 ? raw.indexOf(DSH_END, b) : -1
+  if (b >= 0 && e < 0) throw new Error(`повреждённый блок agent-guard в ${patchFile}: нет завершающего маркера`)
+  let next: string
+  if (b >= 0 && e >= 0) {
+    next = raw.slice(0, b) + block + raw.slice(e + DSH_END.length)
+  } else {
+    const sep = !raw.trim() ? "" : (raw.endsWith("\n") ? "\n" : "\n\n")
+    next = raw + sep + block + "\n"
+  }
+  if (next === raw) {
+    return { code: 0, changed: false, existed: exists, target: patchFile, foreign: 0, message: `   dsh: мост уже настроен, изменений нет (${patchFile})` }
+  }
+  if (dry) {
+    return { code: 0, changed: true, existed: exists, target: patchFile, foreign: 0, message: `   dsh: [dry-run] будет ${exists ? "обновлён" : "создан"} блок в ${patchFile} (configPath: ${hooksPath})` }
+  }
+  const link = exists && lstatSync(patchFile).isSymbolicLink() ? realpathSync(patchFile) : patchFile
+  let backup: string | undefined
+  if (exists) {
+    const ts = stamp()
+    let bak = `${patchFile}.bak-${ts}`
+    let i = 1
+    while (existsSync(bak)) bak = `${patchFile}.bak-${ts}-${i++}`
+    try {
+      copyFileSync(link, bak)
+    } catch (e: any) {
+      throw new Error(`не удалось сделать backup ${patchFile}: ${e?.message ?? e}`)
+    }
+    backup = bak
+  }
+  try { atomicWrite(link, next) } catch (e: any) { throw new Error(`не удалось записать ${patchFile}: ${e?.message ?? e}; файл не изменён`) }
+  const msgs: string[] = []
+  if (backup) msgs.push(`   dsh: backup ${backup}`)
+  msgs.push(`   dsh: мост @deepseek-ai/dsh-hooks-claude-code ${exists ? "обновлён" : "добавлен"} в ${patchFile} (configPath: ${hooksPath})`)
+  return { code: 0, changed: true, existed: exists, target: patchFile, foreign: 0, message: msgs.join("\n"), backup }
+}
+
+export function mergeDshPatchCli(patchFile: string, hooksPath: string, dryRun: boolean): number {
+  try {
+    const r = mergeDshPatchFile(patchFile, hooksPath, { dryRun })
+    process.stdout.write(r.message + "\n")
+    return 0
+  } catch (e: any) {
+    process.stderr.write(`   ОШИБКА: ${patchFile}: ${e?.message ?? e}; файл не изменён\n`)
+    return 2
+  }
+}
