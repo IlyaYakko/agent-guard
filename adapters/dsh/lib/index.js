@@ -89,13 +89,24 @@ function runGuard(binPath, payload, timeoutMs) {
   return new Promise((resolve) => {
     let child
     try {
-      const useShell = process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(binPath)
-      child = spawn(binPath, ['hook', 'claude'], {
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true,
-        shell: useShell,
-        env: process.env,
-      })
+      if (process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(binPath)) {
+        // .cmd/.bat нельзя запускать напрямую; shell:true в Bun на Windows иногда
+        // роняет процесс, поэтому вызываем cmd.exe сами с фиксированными аргументами.
+        const comspec = process.env.ComSpec || 'cmd.exe'
+        const command = `"${binPath}" hook claude`
+        child = spawn(comspec, ['/d', '/s', '/c', `"${command}"`], {
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+          windowsVerbatimArguments: true,
+          env: process.env,
+        })
+      } else {
+        child = spawn(binPath, ['hook', 'claude'], {
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+          env: process.env,
+        })
+      }
     } catch (e) {
       resolve({ kind: 'deny', reason: `agent-guard: не удалось запустить ${binPath}: ${String(e?.message ?? e)} (fail closed)` })
       return
