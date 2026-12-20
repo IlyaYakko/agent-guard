@@ -3,13 +3,14 @@
  *
  * Слушает `tools/pre-execute` (DSH 0.3.x) для всех инструментов без матчеров:
  * pwsh, read, write, edit, apply_patch, grep, glob, MCP и т. д. Отдаёт вызов
- * `agent-guard hook claude` по stdin и возвращает типизированный PreToolDecision:
+ * `agent-guard hook dsh` по stdin (внутренний структурированный транспорт) и
+ * возвращает типизированный PreToolDecision:
  *   allow → next() (передаём решение дальше по цепочке DSH);
  *   deny  → { kind: 'deny', reason, info }.
  *
- * Fail-closed: отсутствие/поломка бинарника, таймаут, невалидный ответ, ошибка
- * самого плагина или политики → deny. Режим log/enforce задаёт политика guard.
- * Плагин не заменяет sandbox/approval DSH.
+ * Fail-closed: отсутствие/поломка бинарника, таймаут, отмена (exec.signal),
+ * невалидный ответ, ошибка самого плагина или политики → deny. Режим log/enforce
+ * задаёт политика guard. Плагин не заменяет sandbox/approval DSH.
  */
 import { spawn } from 'node:child_process'
 
@@ -21,11 +22,16 @@ const DEFAULT_TIMEOUT_MS = 15000
 const ERROR_NAME = 'AgentGuardError'
 const ERROR_CODE = 'AGENT_GUARD_DENIED'
 
-function deny(reason) {
+function deny(reason, meta) {
+  const info = { name: ERROR_NAME, code: ERROR_CODE }
+  if (meta && typeof meta === 'object') {
+    if (meta.level) info.level = String(meta.level)
+    if (meta.rule) info.rule = String(meta.rule)
+  }
   return {
     kind: 'deny',
     reason: String(reason || 'agent-guard: действие запрещено'),
-    info: { name: ERROR_NAME, code: ERROR_CODE },
+    info,
   }
 }
 
@@ -63,29 +69,78 @@ function workspaceOf(ctx, exec) {
 function classifyResponse(code, signal, stdout, stderr) {
   const text = stdout.trim()
   if (code === 0) {
-    // Протокол claude-хука agent-guard: пустой stdout = allow.
-    if (!text) return { kind: 'allow' }
+    if (!text) {
+      return deny('agent-guard: пустой ответ guard (fail closed): ожидался структурированный вердикт')
+    }
     try {
       const parsed = JSON.parse(text)
-      const out = parsed?.hookSpecificOutput
-      const decision = out?.permissionDecision
-      if (decision === 'deny') {
-        return { kind: 'deny', reason: String(out?.permissionDecisionReason || 'agent-guard: BLOCK') }
+      const verdict = parsed?.agentGuard
+      if (!verdict || typeof verdict !== 'object') {
+        return deny(`agent-guard: ответ guard без agentGuard (fail closed): ${text.slice(0, 200)}`)
       }
-      if (decision === 'allow') return { kind: 'allow' }
+      if (verdict.decision === 'allow') return { kind: 'allow' }
+      if (verdict.decision === 'deny') {
+        const level = verdict.level === 'soft' ? 'soft' : 'block'
+        const fallback = level === 'soft' ? 'agent-guard: SOFT-BLOCK' : 'agent-guard: BLOCK'
+        return {
+          kind: 'deny',
+          reason: String(verdict.message || fallback),
+          level,
+          rule: typeof verdict.rule === 'string' ? verdict.rule : '',
+        }
+      }
+      return deny(`agent-guard: неожиданное решение guard '${String(verdict.decision)}' (fail closed)`)
     } catch (e) {
-      return { kind: 'deny', reason: `agent-guard: некорректный JSON ответа guard (fail closed): ${String(e?.message ?? e)}` }
+      return deny(`agent-guard: некорректный JSON ответа guard (fail closed): ${String(e?.message ?? e)}`)
     }
-    return { kind: 'deny', reason: `agent-guard: неожиданный ответ guard (fail closed): ${text.slice(0, 200)}` }
   }
   const detail = stderr.trim().slice(0, 300)
-  return {
-    kind: 'deny',
-    reason: `agent-guard: guard завершился с ошибкой (${code ?? signal ?? 'unknown'}) — fail closed${detail ? `: ${detail}` : ''}`,
+  return deny(
+    `agent-guard: guard завершился с ошибкой (${code ?? signal ?? 'unknown'}) — fail closed${detail ? `: ${detail}` : ''}`,
+  )
+}
+
+/** Завершает дочерний процесс вместе с его деревом (таймаут/отмена). */
+function terminateTree(child) {
+  if (!child) return
+  try {
+    if (process.platform === 'win32') {
+      if (!child.pid) {
+        try { child.kill() } catch { /* ignore */ }
+        return
+      }
+      // cmd.exe/.cmd запускает дочерний процесс: убиваем всё дерево через taskkill.
+      const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      })
+      killer.on('error', () => { try { child.kill() } catch { /* ignore */ } })
+      killer.on('exit', (code) => {
+        if (code !== 0) { try { child.kill() } catch { /* ignore */ } }
+      })
+      if (typeof killer.unref === 'function') killer.unref()
+      return
+    }
+    if (!child.pid) {
+      try { child.kill('SIGKILL') } catch { /* ignore */ }
+      return
+    }
+    // POSIX: guard запущен в собственной группе (detached: true), поэтому -pid
+    // завершает и обёртку, и всех её потомков.
+    try { process.kill(-child.pid, 'SIGKILL') } catch {
+      try { child.kill('SIGKILL') } catch { /* ignore */ }
+    }
+  } catch {
+    try { child.kill('SIGKILL') } catch { /* ignore */ }
   }
 }
 
-function runGuard(binPath, payload, timeoutMs) {
+function abortedResult() {
+  return deny('agent-guard: вызов отменён (abort signal) — fail closed', { level: 'block' })
+}
+
+function runGuard(binPath, payload, timeoutMs, signal) {
+  if (signal && signal.aborted) return Promise.resolve(abortedResult())
   return new Promise((resolve) => {
     let child
     try {
@@ -93,7 +148,7 @@ function runGuard(binPath, payload, timeoutMs) {
         // .cmd/.bat нельзя запускать напрямую; shell:true в Bun на Windows иногда
         // роняет процесс, поэтому вызываем cmd.exe сами с фиксированными аргументами.
         const comspec = process.env.ComSpec || 'cmd.exe'
-        const command = `"${binPath}" hook claude`
+        const command = `"${binPath}" hook dsh`
         child = spawn(comspec, ['/d', '/s', '/c', `"${command}"`], {
           stdio: ['pipe', 'pipe', 'pipe'],
           windowsHide: true,
@@ -101,14 +156,15 @@ function runGuard(binPath, payload, timeoutMs) {
           env: process.env,
         })
       } else {
-        child = spawn(binPath, ['hook', 'claude'], {
+        child = spawn(binPath, ['hook', 'dsh'], {
           stdio: ['pipe', 'pipe', 'pipe'],
           windowsHide: true,
           env: process.env,
+          detached: process.platform !== 'win32',
         })
       }
     } catch (e) {
-      resolve({ kind: 'deny', reason: `agent-guard: не удалось запустить ${binPath}: ${String(e?.message ?? e)} (fail closed)` })
+      resolve(deny(`agent-guard: не удалось запустить ${binPath}: ${String(e?.message ?? e)} (fail closed)`))
       return
     }
 
@@ -116,22 +172,47 @@ function runGuard(binPath, payload, timeoutMs) {
     let stderr = ''
     let settled = false
     let timer = null
+    let abortListener = null
+
+    const removeAbort = () => {
+      if (!signal || !abortListener) return
+      try {
+        if (typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', abortListener)
+        else if (typeof signal.removeListener === 'function') signal.removeListener('abort', abortListener)
+      } catch { /* ignore */ }
+      abortListener = null
+    }
 
     const finish = (result) => {
       if (settled) return
       settled = true
       if (timer !== null) clearTimeout(timer)
+      removeAbort()
       resolve(result)
     }
 
     timer = setTimeout(() => {
-      try { child.kill() } catch { /* ignore */ }
-      finish({ kind: 'deny', reason: `agent-guard: таймаут ${timeoutMs} мс (fail closed)` })
+      terminateTree(child)
+      finish(deny(`agent-guard: таймаут ${timeoutMs} мс (fail closed)`, { level: 'block' }))
     }, timeoutMs)
     if (typeof timer.unref === 'function') timer.unref()
 
+    if (signal) {
+      abortListener = () => {
+        terminateTree(child)
+        finish(abortedResult())
+      }
+      try {
+        if (typeof signal.addEventListener === 'function') signal.addEventListener('abort', abortListener, { once: true })
+        else if (typeof signal.addListener === 'function') signal.addListener('abort', abortListener)
+        else abortListener = null
+      } catch {
+        abortListener = null
+      }
+    }
+
     child.on('error', (e) => {
-      finish({ kind: 'deny', reason: `agent-guard: ошибка запуска ${binPath}: ${String(e?.message ?? e)} (fail closed)` })
+      finish(deny(`agent-guard: ошибка запуска ${binPath}: ${String(e?.message ?? e)} (fail closed)`))
     })
     child.stdout?.on('data', (chunk) => {
       if (stdout.length < MAX_STDOUT) stdout += chunk.toString('utf8')
@@ -139,14 +220,16 @@ function runGuard(binPath, payload, timeoutMs) {
     child.stderr?.on('data', (chunk) => {
       if (stderr.length < 4096) stderr += chunk.toString('utf8')
     })
-    child.on('close', (code, signal) => {
-      finish(classifyResponse(code, signal, stdout, stderr))
+    child.stdin?.on('error', () => { /* guard мог завершиться до записи; итог даст close/timeout */ })
+    child.on('close', (code, closeSignal) => {
+      finish(classifyResponse(code, closeSignal, stdout, stderr))
     })
 
     try {
       child.stdin.end(JSON.stringify(payload))
     } catch (e) {
-      finish({ kind: 'deny', reason: `agent-guard: не удалось передать вызов guard: ${String(e?.message ?? e)} (fail closed)` })
+      terminateTree(child)
+      finish(deny(`agent-guard: не удалось передать вызов guard: ${String(e?.message ?? e)} (fail closed)`))
     }
   })
 }
@@ -164,10 +247,10 @@ export function apply(ctx, config = {}) {
 
   ctx.on('tools/pre-execute', async (exec, next) => {
     if (typeof next !== 'function') {
-      return deny('agent-guard: next() недоступен — fail closed')
+      return deny('agent-guard: next() недоступен — fail closed', { level: 'block' })
     }
     if (!binPath) {
-      return deny('agent-guard: binPath не настроен — вызов заблокирован (fail closed). Переустанови адаптер DSH.')
+      return deny('agent-guard: binPath не настроен — вызов заблокирован (fail closed). Переустанови адаптер DSH.', { level: 'block' })
     }
     const payload = {
       hook_event_name: 'PreToolUse',
@@ -177,10 +260,15 @@ export function apply(ctx, config = {}) {
       session_id: sessionIdOf(exec),
       cwd: workspaceOf(ctx, exec),
     }
-    const result = await runGuard(binPath, payload, timeoutMs)
+    const result = await runGuard(binPath, payload, timeoutMs, exec?.signal)
     if (result.kind === 'allow') return next()
     const reason = result.reason || 'agent-guard: действие запрещено'
-    try { ctx?.logger?.warn?.(`agent-guard: deny ${payload.tool_name}: ${reason.slice(0, 300)}`) } catch { /* ignore */ }
-    return deny(reason)
+    const level = result.level || 'block'
+    const rule = result.rule || ''
+    try {
+      const suffix = rule ? ` [${rule}]` : ''
+      ctx?.logger?.warn?.(`agent-guard: deny ${level}${suffix} ${payload.tool_name}: ${reason.slice(0, 300)}`)
+    } catch { /* ignore */ }
+    return deny(reason, { level, rule })
   })
 }

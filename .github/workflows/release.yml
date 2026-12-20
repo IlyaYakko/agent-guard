@@ -29,6 +29,19 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.2.19"
+      - name: Verify release tag matches version
+        run: |
+          ver=$(python3 -c "import json; print(json.load(open('package.json'))['version'])")
+          if [ "v$ver" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME != version v$ver" >&2
+            exit 1
+          fi
+          grep -q "const VERSION = \"$ver\"" src/cli.ts
+          dsh_ver=$(python3 -c "import json; print(json.load(open('adapters/dsh/package.json'))['version'])")
+          if [ "$dsh_ver" != "$ver" ]; then
+            echo "adapters/dsh version $dsh_ver != $ver" >&2
+            exit 1
+          fi
       - name: Compile standalone binary
         run: |
           mkdir -p dist

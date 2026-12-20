@@ -3,7 +3,8 @@
  * Проверяем реальный вызов agent-guard через wrapper, deny/allow для pwsh/write/edit/
  * apply_patch/read, fail-closed (нет бинаря, битая политика, placeholder binPath).
  */
-import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
+import { spawnSync } from "node:child_process"
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
@@ -22,6 +23,7 @@ function writePolicy(file: string, mode: "enforce" | "log") {
   writeFileSync(file, JSON.stringify({
     mode,
     block: [{ id: "rm-root", pattern: "^\\s*rm\\s+-rf\\s+/\\s*$", why: "test block" }],
+    soft: [{ id: "soft-reboot", pattern: "^\\s*reboot\\s*$", why: "test soft" }],
     fileBlock: [{ id: "write-secret", pattern: "^/etc/agent-guard-secret(?:/|$)", why: "test secret write" }],
     readBlock: [{ id: "read-secret", pattern: "^/etc/agent-guard-secret(?:/|$)", why: "test secret read" }],
   }, null, 2))
@@ -68,6 +70,50 @@ function mountPlugin(cfg: any) {
   return found?.[1]
 }
 
+function makeScriptWrapper(name: string, jsBody: string): string {
+  const dir = path.join(BASE, name)
+  mkdirSync(dir, { recursive: true })
+  const script = path.join(dir, "fake-guard.mjs")
+  writeFileSync(script, jsBody)
+  const bun = process.execPath
+  if (process.platform === "win32") {
+    const file = path.join(dir, "agent-guard.cmd")
+    writeFileSync(file, `@echo off\r\n"${bun}" "${script}"\r\n`)
+    return file
+  }
+  const file = path.join(dir, "agent-guard")
+  const shq = (s: string) => "'" + s.replace(/'/g, "'\\''") + "'"
+  writeFileSync(file, `#!/bin/sh\nexec ${shq(bun)} ${shq(script)}\n`)
+  chmodSync(file, 0o755)
+  return file
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+async function waitForFile(file: string, ms: number): Promise<boolean> {
+  const end = Date.now() + ms
+  while (Date.now() < end) {
+    if (existsSync(file)) return true
+    await sleep(25)
+  }
+  return existsSync(file)
+}
+function isAlive(pid: number): boolean {
+  if (!Number.isFinite(pid) || pid <= 0) return false
+  if (process.platform === "win32") {
+    const r = spawnSync("tasklist", ["/FI", `PID eq ${pid}`, "/NH"], { encoding: "utf-8" })
+    return (r.stdout ?? "").includes(String(pid))
+  }
+  try { process.kill(pid, 0); return true } catch { return false }
+}
+async function waitDead(pid: number, ms = 3000): Promise<boolean> {
+  const end = Date.now() + ms
+  while (Date.now() < end) {
+    if (!isAlive(pid)) return true
+    await sleep(50)
+  }
+  return !isAlive(pid)
+}
+
 const modPath = pathToFileURL(path.join(ROOT, "adapters", "dsh", "lib", "index.js")).href
 const plugin: any = await import(modPath)
 
@@ -90,11 +136,18 @@ try {
     return { result, nextCalled }
   }
 
-  // 1. pwsh: опасная команда → hard deny
+  // 1. pwsh: опасная команда → hard deny (структурированный уровень/правило)
   let r = await call("pwsh", { command: "rm -rf /" })
   check("pwsh dangerous command denied",
     r.nextCalled === 0 && r.result?.kind === "deny" && /BLOCK \[rm-root\]/.test(r.result?.reason ?? "")
-    && r.result?.info?.code === "AGENT_GUARD_DENIED", JSON.stringify(r))
+    && r.result?.info?.code === "AGENT_GUARD_DENIED"
+    && r.result?.info?.level === "block" && r.result?.info?.rule === "rm-root", JSON.stringify(r))
+
+  // 1b. SOFT остаётся deny (не подменяется человеческим approval), но уровень виден в info
+  r = await call("pwsh", { command: "reboot" })
+  check("pwsh soft stays deny with structured level",
+    r.nextCalled === 0 && r.result?.kind === "deny" && /SOFT-BLOCK/.test(r.result?.reason ?? "")
+    && r.result?.info?.level === "soft" && r.result?.info?.rule === "soft-reboot", JSON.stringify(r))
 
   // 2. pwsh: безопасная команда → next()
   r = await call("pwsh", { command: "echo ok" })
@@ -183,6 +236,100 @@ try {
     async () => { wdNext++; return { kind: "downstream-wd" } })
   check("workingDirectory resolved without breaking handler",
     wdQueried && wdNext === 1 && wdRes?.kind === "downstream-wd", JSON.stringify(wdRes))
+
+  // 13. timeout: завершает дерево процессов и возвращает deny (fail closed)
+  const slowJs = [
+    'import { spawn } from "node:child_process"',
+    'import { writeFileSync } from "node:fs"',
+    'if (process.env.AG_SLOW_PID_FILE) writeFileSync(process.env.AG_SLOW_PID_FILE, String(process.pid))',
+    'const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" })',
+    'if (process.env.AG_SLOW_CHILD_PID_FILE && child.pid) writeFileSync(process.env.AG_SLOW_CHILD_PID_FILE, String(child.pid))',
+    'setInterval(() => {}, 1000)',
+  ].join("\n")
+  const slowBin = makeScriptWrapper("slow-timeout", slowJs)
+  const pidTimeout = path.join(BASE, "slow-timeout.pid")
+  const childPidTimeout = path.join(BASE, "slow-timeout-child.pid")
+  process.env.AG_SLOW_PID_FILE = pidTimeout
+  process.env.AG_SLOW_CHILD_PID_FILE = childPidTimeout
+  const timeoutHandler = mountPlugin({ binPath: slowBin, timeoutMs: 2000 })
+  nextCalled = 0
+  const tTimeout = Date.now()
+  const timeoutRes = await timeoutHandler!(
+    { name: "pwsh", arguments: { command: "echo ok" }, agent: { session }, callId: "call_timeout" },
+    async () => { nextCalled++; return { kind: "downstream-timeout" } },
+  )
+  const timeoutElapsed = Date.now() - tTimeout
+  check("timeout denies fail-closed quickly",
+    nextCalled === 0 && timeoutRes?.kind === "deny" && /таймаут/.test(timeoutRes?.reason ?? "")
+    && timeoutElapsed < 8000, JSON.stringify({ timeoutElapsed, timeoutRes }))
+  const gotTimeoutPids = (await waitForFile(pidTimeout, 1000)) && (await waitForFile(childPidTimeout, 1000))
+  if (gotTimeoutPids) {
+    const rootPid = Number(readFileSync(pidTimeout, "utf-8").trim())
+    const childPid = Number(readFileSync(childPidTimeout, "utf-8").trim())
+    check("timeout kills guard and child tree",
+      (await waitDead(rootPid)) && (await waitDead(childPid)), JSON.stringify({ rootPid, childPid }))
+  } else {
+    check("timeout kills guard and child tree", false, "pid files were not written before timeout")
+  }
+  delete process.env.AG_SLOW_PID_FILE
+  delete process.env.AG_SLOW_CHILD_PID_FILE
+
+  // 2913. exec.signal: отмена завершает дерево и возвращает deny
+  const abortBin = makeScriptWrapper("slow-abort", slowJs)
+  const pidAbort = path.join(BASE, "slow-abort.pid")
+  const childPidAbort = path.join(BASE, "slow-abort-child.pid")
+  process.env.AG_SLOW_PID_FILE = pidAbort
+  process.env.AG_SLOW_CHILD_PID_FILE = childPidAbort
+  const abortHandler = mountPlugin({ binPath: abortBin, timeoutMs: 15000 })
+  const controller = new AbortController()
+  nextCalled = 0
+  const tAbort = Date.now()
+  const abortPromise = abortHandler!(
+    { name: "pwsh", arguments: { command: "echo ok" }, agent: { session }, callId: "call_abort", signal: controller.signal },
+    async () => { nextCalled++; return { kind: "downstream-abort" } },
+  )
+  setTimeout(() => controller.abort(), 300)
+  const abortRes = await abortPromise
+  const abortElapsed = Date.now() - tAbort
+  check("abort signal denies fail-closed quickly",
+    nextCalled === 0 && abortRes?.kind === "deny" && /отменён|abort/i.test(abortRes?.reason ?? "")
+    && abortElapsed < 5000, JSON.stringify({ abortElapsed, abortRes }))
+  const gotAbortPids = (await waitForFile(pidAbort, 1000)) && (await waitForFile(childPidAbort, 1000))
+  if (gotAbortPids) {
+    const rootPid = Number(readFileSync(pidAbort, "utf-8").trim())
+    const childPid = Number(readFileSync(childPidAbort, "utf-8").trim())
+    check("abort kills guard and child tree",
+      (await waitDead(rootPid)) && (await waitDead(childPid)), JSON.stringify({ rootPid, childPid }))
+  } else {
+    check("abort kills guard and child tree", false, "pid files were not written before abort")
+  }
+  delete process.env.AG_SLOW_PID_FILE
+  delete process.env.AG_SLOW_CHILD_PID_FILE
+
+  // 14. уже отменённый signal: deny без запуска guard
+  nextCalled = 0
+  const preAborted = new AbortController()
+  preAborted.abort()
+  const tPre = Date.now()
+  const preRes = await handler!(
+    { name: "pwsh", arguments: { command: "echo ok" }, agent: { session }, signal: preAborted.signal },
+    async () => { nextCalled++; return { kind: "downstream" } },
+  )
+  check("pre-aborted signal denies without next",
+    nextCalled === 0 && preRes?.kind === "deny" && Date.now() - tPre < 1000, JSON.stringify(preRes))
+
+  // 15. старый/неструктурированный ответ guard → fail closed (не allow)
+  const legacyBin = makeScriptWrapper("legacy-response",
+    'console.log(JSON.stringify({ hookSpecificOutput: { permissionDecision: "allow" } }))')
+  const legacy = mountPlugin({ binPath: legacyBin, timeoutMs: 5000 })
+  nextCalled = 0
+  const legacyRes = await legacy!(
+    { name: "pwsh", arguments: { command: "echo ok" }, agent: { session } },
+    async () => { nextCalled++; return { kind: "downstream" } },
+  )
+  check("unstructured guard response fails closed",
+    nextCalled === 0 && legacyRes?.kind === "deny" && /agentGuard|fail closed/i.test(legacyRes?.reason ?? ""),
+    JSON.stringify(legacyRes))
 } finally {
   rmSync(BASE, { recursive: true, force: true })
 }

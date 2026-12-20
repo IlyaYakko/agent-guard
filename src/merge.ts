@@ -457,3 +457,174 @@ export function addDshBundleCli(profileDir: string, linkDir: string, name: strin
     return 2
   }
 }
+
+// --- Удаление только хуков agent-guard (uninstall/rollback), чужие хуки сохраняются ---
+
+export function removeHooksFile(kind: Kind, filePath: string, opts: { dryRun?: boolean } = {}): MergeOutcome {
+  if (!HOOK_HARNESSES.includes(kind)) throw new Error(`неизвестный harness: ${kind}`)
+  const dry = !!opts.dryRun
+  const { exists, data } = readJson(filePath)
+  if (!exists) {
+    return { code: 0, changed: false, existed: false, target: filePath, foreign: 0, message: `   ${kind}: ${filePath} нет — пропуск` }
+  }
+  const orig = JSON.stringify(data)
+  const copy: Json = JSON.parse(orig)
+  let removed = 0
+  let foreign = 0
+  const hooks = copy.hooks
+  if (hooks && typeof hooks === "object" && !Array.isArray(hooks)) {
+    if (kind === "cursor" || kind === "copilot") {
+      const list = kind === "cursor" ? hooks.preToolUse : hooks.preToolUse
+      if (Array.isArray(list)) {
+        const kept: any[] = []
+        for (const h of list) {
+          if (isOurs(h, kind)) removed++
+          else { foreign++; kept.push(h) }
+        }
+        if (removed > 0) {
+          if (kept.length) hooks.preToolUse = kept
+          else delete hooks.preToolUse
+        }
+      }
+      if (kind === "cursor" && Array.isArray(hooks.beforeShellExecution)) {
+        const kept = hooks.beforeShellExecution.filter((h: any) => {
+          if (isOurs(h, "cursor")) { removed++; return false }
+          return true
+        })
+        if (kept.length) hooks.beforeShellExecution = kept
+        else delete hooks.beforeShellExecution
+      }
+    } else {
+      const event = hookLabel(kind)
+      const list = hooks[event]
+      if (Array.isArray(list)) {
+        const keptGroups: any[] = []
+        for (const g of list) {
+          if (g && typeof g === "object" && Array.isArray(g.hooks)) {
+            const others = g.hooks.filter((h: any) => {
+              if (isOurs(h, kind)) { removed++; return false }
+              return true
+            })
+            const keptOwn = g.hooks.length - others.length
+            if (others.length) {
+              if (keptOwn > 0) keptGroups.push({ ...g, hooks: others })
+              else keptGroups.push(g)
+              foreign += others.length
+            }
+            continue
+          }
+          keptGroups.push(g)
+        }
+        if (removed > 0) {
+          if (keptGroups.length) hooks[event] = keptGroups
+          else delete hooks[event]
+        }
+      }
+    }
+    if (Object.keys(hooks).length === 0) delete copy.hooks
+  }
+  const changed = JSON.stringify(copy) !== orig
+  if (!changed) {
+    return {
+      code: 0, changed: false, existed: true, target: filePath, foreign,
+      message: `   ${kind}: хуков agent-guard нет — изменений нет${dry ? " [dry-run]" : ""}`,
+    }
+  }
+  const link = lstatSync(filePath).isSymbolicLink() ? realpathSync(filePath) : filePath
+  if (dry) {
+    return {
+      code: 0, changed: true, existed: true, target: filePath, foreign,
+      message: `   ${kind}: [dry-run] будет удалено хуков agent-guard: ${removed} из ${filePath}; чужих сохранено: ${foreign}`,
+    }
+  }
+  const ts = stamp()
+  let bak = `${filePath}.bak-${ts}`
+  let i = 1
+  while (existsSync(bak)) bak = `${filePath}.bak-${ts}-${i++}`
+  try {
+    copyFileSync(link, bak)
+    try { chmodSync(bak, 0o600) } catch { /* Windows */ }
+  } catch (e: any) {
+    throw new Error(`не удалось сделать backup ${filePath}: ${e?.message ?? e}`)
+  }
+  try {
+    atomicWrite(link, JSON.stringify(copy, null, 2) + "\n")
+  } catch (e: any) {
+    throw new Error(`не удалось записать ${filePath}: ${e?.message ?? e}; файл не изменён`)
+  }
+  return {
+    code: 0, changed: true, existed: true, target: filePath, foreign, backup: bak,
+    message: `   ${kind}: backup ${bak}\n   ${kind}: удалено хуков agent-guard: ${removed} из ${filePath} (чужих сохранено: ${foreign}, прочие ключи сохранены)`,
+  }
+}
+
+export function removeHooksCli(kind: string, filePath: string, dryRun: boolean): number {
+  try {
+    const r = removeHooksFile(kind as Kind, filePath, { dryRun })
+    process.stdout.write(r.message + "\n")
+    return 0
+  } catch (e: any) {
+    process.stderr.write(`   ОШИБКА: ${filePath}: ${e?.message ?? e}; файл не изменён\n`)
+    return 2
+  }
+}
+
+export function removeDshBundleFromProfile(profileDir: string, name = "agent-guard-dsh", opts: { dryRun?: boolean } = {}): MergeOutcome {
+  const dry = !!opts.dryRun
+  const manifestPath = path.join(profileDir, "package.json")
+  if (!existsSync(manifestPath)) {
+    return { code: 0, changed: false, existed: false, target: manifestPath, foreign: 0, message: `   dsh: ${manifestPath} нет — пропуск` }
+  }
+  let raw = ""
+  try { raw = readFileSync(manifestPath, "utf-8") } catch (e: any) { throw new Error(`не удалось прочитать ${manifestPath}: ${e?.message ?? e}`) }
+  let data: Json
+  try { data = JSON.parse(raw) } catch (e: any) { throw new Error(`некорректный JSON в ${manifestPath}: ${e?.message ?? e}`) }
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error(`${manifestPath}: ожидается JSON-объект`)
+  let removed = 0
+  if (data.dependencies && typeof data.dependencies === "object" && !Array.isArray(data.dependencies)) {
+    if (Object.prototype.hasOwnProperty.call(data.dependencies, name)) {
+      delete data.dependencies[name]
+      removed++
+    }
+  }
+  if (data.dsh && typeof data.dsh === "object" && data.dsh.profile && typeof data.dsh.profile === "object" && Array.isArray(data.dsh.profile.bundles)) {
+    const before = data.dsh.profile.bundles.length
+    data.dsh.profile.bundles = data.dsh.profile.bundles.filter((x: any) => x !== name)
+    if (data.dsh.profile.bundles.length !== before) removed++
+  }
+  if (removed === 0) {
+    return {
+      code: 0, changed: false, existed: true, target: manifestPath, foreign: 0,
+      message: `   dsh: bundle ${name} не найден в ${manifestPath} — изменений нет${dry ? " [dry-run]" : ""}`,
+    }
+  }
+  const next = JSON.stringify(data, null, 2) + "\n"
+  if (dry) {
+    return {
+      code: 0, changed: true, existed: true, target: manifestPath, foreign: 0,
+      message: `   dsh: [dry-run] будет удалён bundle ${name} из ${manifestPath}`,
+    }
+  }
+  const link = lstatSync(manifestPath).isSymbolicLink() ? realpathSync(manifestPath) : manifestPath
+  const ts = stamp()
+  let bak = `${manifestPath}.bak-${ts}`
+  let i = 1
+  while (existsSync(bak)) bak = `${manifestPath}.bak-${ts}-${i++}`
+  try { copyFileSync(link, bak) } catch (e: any) { throw new Error(`не удалось сделать backup ${manifestPath}: ${e?.message ?? e}`) }
+  try { atomicWrite(link, next) } catch (e: any) { throw new Error(`не удалось записать ${manifestPath}: ${e?.message ?? e}; файл не изменён`) }
+  return {
+    code: 0, changed: true, existed: true, target: manifestPath, foreign: 0, backup: bak,
+    message: `   dsh: backup ${bak}\n   dsh: bundle ${name} удалён из ${manifestPath}`,
+  }
+}
+
+export function removeDshBundleCli(profileDir: string, name: string, dryRun: boolean): number {
+  try {
+    const r = removeDshBundleFromProfile(profileDir, name || "agent-guard-dsh", { dryRun })
+    process.stdout.write(r.message + "\n")
+    return 0
+  } catch (e: any) {
+    process.stderr.write(`   ОШИБКА: ${profileDir}: ${e?.message ?? e}; файл не изменён\n`)
+    return 2
+  }
+}

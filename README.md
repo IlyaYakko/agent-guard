@@ -1,6 +1,11 @@
 # agent-guard — детерминированный контроль действий LLM-агента
 
 > **Версии:** `v0.1.0` (тег `v0.1.0-linux-only`) — **Linux only (WSL)**, исходная проверенная версия.
+> `v0.2.3-rc.1` (тег `v0.2.3-rc.1`) — кандидат к живому тесту Windows/DSH Desktop: установка
+> закреплена на теге/релизе (не `main`), внутренний транспорт `agent-guard hook dsh` отдаёт
+> структурированный вердикт `{agentGuard: ...}`, DSH-плагин обрабатывает `exec.signal` и
+> завершает дерево процессов по таймауту/отмене, добавлены `uninstall.sh`/`uninstall.ps1`
+> (dry-run, откат конфигов, `--purge`). Живой прогон на Windows/DSH Desktop ещё не выполнен.
 > `v0.2.2` (тег `v0.2.2`) — **Linux + macOS + нативный Windows без WSL** (`install.sh` / `install.ps1`,
 > `policy.windows.example.json`), адаптеры для Claude Code, Codex, GitHub Copilot CLI, Cursor,
 > Gemini CLI, OpenCode и **DeepSeek Harness (нативный Cordis-плагин `tools/pre-execute`)**. К релизу
@@ -101,8 +106,10 @@
 
 ### Linux / macOS
 
+Для установки бери **закреплённый тег**, а не плавающий `main`:
+
 ```bash
-git clone https://github.com/IlyaYakko/agent-guard.git
+git clone --branch v0.2.3-rc.1 --depth 1 https://github.com/IlyaYakko/agent-guard.git
 cd agent-guard
 
 # 1) план без изменений (показать человеку):
@@ -115,7 +122,7 @@ sudo ./install.sh --harness codex --policy policy.example.json
 ### Windows (нативно, без WSL)
 
 ```powershell
-git clone https://github.com/IlyaYakko/agent-guard.git
+git clone --branch v0.2.3-rc.1 --depth 1 https://github.com/IlyaYakko/agent-guard.git
 cd agent-guard
 
 # план (ничего не меняет):
@@ -130,9 +137,11 @@ cd agent-guard
   `bin\agent-guard.cmd`), без прав администратора — `User` (`%LOCALAPPDATA%\agent-guard`);
   явно — `-Scope System|User`;
 - `install.ps1` берёт `dist\agent-guard-windows-x64.exe`, иначе скачивает бинарник из
-  GitHub Releases (`latest/download/agent-guard-windows-x64.exe`) и **сверяет его SHA256 с
-  `SHA256SUMS` из релиза** (для локального exe можно передать `-Sha256 <hex>`; без него —
-  предупреждение), иначе `bun` + `src`;
+  GitHub Releases (`releases/download/<ReleaseTag>/agent-guard-windows-x64.exe`) и **сверяет его
+  SHA256 с `SHA256SUMS` того же тега** (для локального exe можно передать `-Sha256 <hex>`; без него —
+  предупреждение), иначе `bun` + `src`. По умолчанию `ReleaseTag = v0.2.3-rc.1` (переопределить:
+  `-ReleaseTag` или env `AGENT_GUARD_RELEASE_TAG`); политика и DSH-плагин при скачивании тоже
+  берутся из этого тега, не из `main`;
 - хуки пишутся в `%USERPROFILE%\.codex\hooks.json`, `%USERPROFILE%\.claude\settings.json` и т.д.;
   для Cursor — в `.cursor\hooks.json` проекта, если есть `.cursor`.
 
@@ -159,9 +168,14 @@ cd agent-guard
 Cordis с `cordis.patch.yml`) — без экспериментального `@deepseek-ai/dsh-hooks-claude-code`, без
 матчеров и без профиля, зашитого в установщике. Плагин слушает `tools/pre-execute` для **всех**
 инструментов (`pwsh`, `read`, `write`, `edit`, `apply_patch`, `grep`, `glob`, MCP и др.), передаёт
-вызов во внутренний транспорт `agent-guard hook claude` и возвращает DSH типизированный
-`PreToolDecision`: allow → `next()`, deny → `{ kind: 'deny', reason, info }`. Это тот же
-guard, но нативный перехват DSH; режим `enforce`/`log` задаётся `mode` в политике.
+вызов во внутренний структурированный транспорт `agent-guard hook dsh` и возвращает DSH
+типизированный `PreToolDecision`: allow → `next()`, deny → `{ kind: 'deny', reason, info }`.
+Вердикт `hook dsh` — `{agentGuard: {schema, decision, level, rule, message}}`; `SOFT` остаётся
+`deny` с `level: "soft"` (пауза и ack агента, **не** человеческий approval; нативный `ask` в rc
+не включается). При `exec.signal` (отмена) плагин возвращает `deny` и завершает дерево процессов;
+таймаут делает то же. Это тот же guard, но нативный перехват DSH; режим `enforce`/`log`
+задаётся `mode` в политике. `mode: log` — наблюдение, а не выключение guard: сбой/недоступность
+guard или плагина всё равно даёт `deny`.
 
 ```bash
 # Linux/macOS: профиль найдётся сам (desktop → web → первый); явно — --dsh-profile desktop
@@ -186,9 +200,11 @@ sudo ./install.sh --harness dsh --policy policy.example.json
    `%LOCALAPPDATA%\agent-guard\logs\`) появляется запись `deny`. Если профиль не найден —
    открой DSH один раз (создастся профиль) или передай `--dsh-profile` / `-DshProfile`.
 
-**Fail-closed:** если бинарник/обёртка guard отсутствует или не запустился, ответ пустой/некорректный,
-политика невалидна или превышен таймаут — плагин возвращает `deny`, а не пропускает вызов.
-Штатные sandbox и approval DSH при этом остаются включёнными; guard — дополнительный слой.
+**Fail-closed:** если бинарник/обёртка guard отсутствует или не запустился, ответ пустой/некорректный
+(в т.ч. старый формат без `agentGuard`), политика невалидна, сработал `exec.signal` или превышен
+таймаут — плагин возвращает `deny`, а не пропускает вызов; при таймауте/отмене дерево процессов
+guard завершается (`taskkill /T /F` на Windows, группа процессов на POSIX). Штатные sandbox и
+approval DSH при этом остаются включёнными; guard — дополнительный слой.
 
 Установщик (Linux/macOS; на Windows — аналогично в `C:\ProgramData\agent-guard`):
 1. кладёт ядро в `/opt/agent-guard` (root:root, только чтение агентом);
@@ -204,6 +220,35 @@ sudo ./install.sh --harness dsh --policy policy.example.json
 или изменено (в т.ч. сколько чужих хуков сохранится), и **ничего не записывает**.
 
 Проверка: `agent-guard verify`, `agent-guard status`, `agent-guard selftest`.
+
+## Удаление и откат
+
+Сначала покажи план без изменений, затем запускай откат:
+
+```bash
+# Linux/macOS
+./uninstall.sh --dry-run --target-home "$HOME" --project "$PWD"
+sudo ./uninstall.sh --target-home "$HOME" --project "$PWD"
+```
+```powershell
+# Windows (PowerShell от администратора — для Scope System)
+.\uninstall.ps1 -DryRun -Project .
+.\uninstall.ps1 -Project .
+```
+
+- Убирает только хуки/плагины agent-guard из JSON-конфигов harness (чужие ключи/хуки и
+  symlink сохраняются, перед изменением делается `.bak-<timestamp>`), DSH bundle из
+  `package.json` и `node_modules/agent-guard-dsh`, OpenCode-плагин, CLI-ссылку/обёртку и ядро.
+- Если JSON-конфиг битый, удаление адаптеров останавливается и **ядро не удаляется**, чтобы
+  не оставить harness с хуком без guard. Сначала восстанови файл из бэкапа.
+- По умолчанию политика (`/etc/agent-guard`; на Windows — каталог etc) и журналы/ack
+  (`~/.local/state/agent-guard`; `%LOCALAPPDATA%\agent-guard`) **сохраняются** — повторная
+  установка подхватит политику. Флаги `--purge` / `-Purge` удаляют и их.
+- Windows: `PATH` очищается только если установщик оставил маркер `path-added.txt` (т.е. сам
+  добавлял `BinDir`); чужие записи PATH не трогаются.
+- Параметры путей/профиля те же, что у установщика: `--home`, `--etc`, `--bin`,
+  `--target-home`, `--project`, `--dsh-profile` (Windows: `-HomeDir`, `-EtcDir`, `-BinDir`,
+  `-TargetHome`, `-Project`, `-DshProfile`). `--no-root` / `-NoRoot` — для тестовых путей.
 
 ## Агенту, которому поручена установка (правило согласия)
 
@@ -298,8 +343,10 @@ JSON-файл, читается на каждом вызове:
   `{ "srcDir": "...", "destDir": "...", "mode": "640", "owner": "root", "group": "...", "sudo": true }`
   (разрешается только `[sudo -n] install ... <srcDir/file> <destDir/file>` и `-t <destDir>`;
   симлинк-источник/цель и выход за каталоги отклоняются);
-- `mode`: `enforce` (по умолчанию, если поле отсутствует) или `log` (только журнал);
-  неизвестное значение — ошибка `validate`/компиляции, а не тихий переход в `log`;
+- `mode`: `enforce` (по умолчанию, если поле отсутствует) или `log` (наблюдение: решение
+  пропускается, но пишется в журнал; это **не** выключение guard — при сбое guard/плагина
+  по-прежнему fail-closed `deny`); неизвестное значение — ошибка `validate`/компиляции,
+  а не тихий переход в `log`;
 - `ack`: `enabled`, `windowMinutes` (окно токена), `minWhyChars` (минимальная длина объяснения).
 
 > `policy.example.json` — рабочий **пример** для homeserver AutoDeploy (`/srv/autodeploy`,
@@ -425,7 +472,10 @@ Guard — сетка на уровне вызовов инструментов. 
 | Команда | Действие |
 |---|---|
 | `agent-guard hook claude\|codex\|copilot\|cursor\|gemini\|opencode` | PreToolUse/BeforeTool-хук: JSON со stdin → deny/allow в формате harness |
+| `agent-guard hook dsh` | внутренний структурированный вердикт `{agentGuard:{schema,decision,level,rule,message}}` для DSH-плагина (не внешний мост) |
 | `agent-guard merge-hooks <harness> <file> --bin <path> [--dry-run]` | безопасно влить хук в JSON-конфиг harness (сохраняя чужие ключи/хуки) |
+| `agent-guard remove-hooks <harness> <file> [--dry-run]` | убрать только хуки agent-guard из JSON-конфига (uninstall) |
+| `agent-guard dsh-profile-remove <profileDir> [--name agent-guard-dsh] [--dry-run]` | убрать bundle agent-guard-dsh из профиля DSH (uninstall) |
 | `agent-guard ack [--session ID] <token> "<why>"` | записать одноразовое подтверждение |
 | `agent-guard verify` | проверить манифест целостности |
 | `agent-guard status` | пути, режим, счётчики правил, состояние ack |
@@ -447,22 +497,46 @@ Windows — `%LOCALAPPDATA%\agent-guard`), `AGENT_GUARD_AUDIT`,
 bun src/cli.ts selftest
 bun src/cli.ts validate policy.example.json
 bun src/cli.ts validate policy.windows.example.json
-bun tests/e2e.ts                    # hook/ack/integrity/secretDirs + адаптеры copilot/cursor/gemini
-python3 tests/install-scenarios.py  # install.sh: codex/claude/copilot/cursor/gemini, dry-run, битый JSON, symlink
+bun tests/e2e.ts                    # hook/ack/integrity/secretDirs + copilot/cursor/gemini + hook dsh
+AGENT_GUARD_TEST_TMP="$PWD/../scratch" bun tests/dsh-plugin.ts  # DSH tools/pre-execute, exec.signal, timeout/дерево, fail-closed
+AGENT_GUARD_TEST_TMP="$PWD/../scratch" python3 tests/install-scenarios.py  # install+uninstall: harness, DSH, dry-run, битый JSON, symlink
 ```
 
 Структура: `src/core.ts` — разбор shell/PowerShell/cmd-команд и путей, компиляция политики;
 `src/runtime.ts` — оценка вызовов, нормализация payload разных harness, ack, журналы,
-целостность; `src/cli.ts` — CLI и хук-режим; `src/merge.ts` — безопасное слияние JSON-конфигов
-5 harness; `adapters/` — шаблон OpenCode-адаптера; `scripts/` — пример канала подтверждения;
-`install.sh` (Linux/macOS) и `install.ps1` (нативный Windows) — установка и манифест;
+целостность; `src/cli.ts` — CLI, хук-режим и структурированный транспорт `hook dsh`;
+`src/merge.ts` — безопасное слияние/удаление JSON-конфигов harness и DSH-профиля;
+`adapters/` — шаблон OpenCode-адаптера и нативный DSH-плагин; `scripts/` — пример канала
+подтверждения; `install.sh`/`install.ps1` (Linux/macOS/Windows) — установка и манифест;
+`uninstall.sh`/`uninstall.ps1` — откат адаптеров/ядра, `--purge` для политики и журналов;
 `policy.example.json` (Linux/Unix) и `policy.windows.example.json` (PowerShell/cmd);
 `rules/recommended.md` — рекомендуемые правила поведения; `tests/` — проверки.
 
 Release-сборка бинарников (`agent-guard-linux-x64`, `linux-arm64`, `darwin-x64`,
 `darwin-arm64`, `windows-x64.exe`) — `.github/workflows/release.yml` (по тегу `v*`).
 
-## Статус v0.2.2 (20.12.2026)
+## Статус v0.2.3-rc.1 (20.12.2026)
+
+- **v0.2.3-rc.1:** установка закреплена на теге/релизе (`git clone --branch v0.2.3-rc.1`,
+  `install.ps1 -ReleaseTag v0.2.3-rc.1`; не `main`); release-workflow проверяет совпадение
+  тега с версией в `package.json`, `src/cli.ts` и `adapters/dsh/package.json`.
+- Внутренний транспорт `agent-guard hook dsh` отдаёт структурированный вердикт
+  `{agentGuard: {schema, decision, level, rule, message}}`; DSH-плагин больше не парсит
+  Claude-формат и при неструктурированном ответе fail-closed `deny`. `SOFT` остаётся
+  `deny` с `level: "soft"` (без подмены человеческим approval; нативный `ask` — после
+  проверки контракта DSH).
+- DSH-плагин обрабатывает `exec.signal`, таймаут и отмену: возвращает `deny` и завершает
+  дерево процессов guard (`taskkill /T /F` на Windows, группа процессов на POSIX).
+  Расширены тесты `tests/dsh-plugin.ts`: структурированные уровни, timeout/abort с деревом
+  процессов, уже отменённый signal, неструктурированный ответ.
+- Добавлены `uninstall.sh` и `uninstall.ps1`: dry-run, удаление только хуков/плагинов
+  agent-guard с сохранением чужих ключей/хуков и symlink, откат DSH bundle и ссылки,
+  безопасная остановка при битом JSON (ядро не удаляется), сохранение политики/журналов
+  по умолчанию и `--purge`/`-Purge`, удаление только добавленной установщиком записи PATH
+  на Windows. Сценарии install+uninstall проверяются в `tests/install-scenarios.py`.
+- **Живой прогон Windows/DSH Desktop `0.3.0-rc.4` ещё не выполнен**; rc предназначен для
+  изолированного тестового профиля/VM, а не для основного профиля. `policy.example.json`
+  (23 block / 38 soft / 10 allowCommands) не менялся.
 
 - **v0.2.2:** нативный DSH-плагин `adapters/dsh` (`agent-guard-dsh`) на `tools/pre-execute`
   вместо Claude-hooks bridge: все инструменты DSH (`pwsh`, `read`, `write`, `edit`, `apply_patch`,
@@ -477,7 +551,8 @@ Release-сборка бинарников (`agent-guard-linux-x64`, `linux-arm64
   в релиз добавлен `SHA256SUMS`, `install.ps1` проверяет хеш скачанного Windows exe (и `-Sha256`).
 - **Релиз `v0.2.0` (20.12.2026):** к GitHub Release приложены бинарники `agent-guard-linux-x64`,
   `agent-guard-linux-arm64`, `agent-guard-darwin-x64`, `agent-guard-darwin-arm64`,
-  `agent-guard-windows-x64.exe`; `install.ps1` скачивает Windows exe из `releases/latest`.
+  `agent-guard-windows-x64.exe` (в v0.2.0 `install.ps1` скачивал exe из `releases/latest`;
+  с v0.2.3-rc.1 — из закреплённого `-ReleaseTag`).
 - `v0.1.0` помечен как **Linux only** (тег/release `v0.1.0-linux-only`).
 - Кроссплатформенность: `install.sh` работает на Linux и macOS (bash 3.2+, без `python3`
   и GNU `realpath`); добавлен нативный `install.ps1` (PowerShell 5.1+, ACL через SIDs,

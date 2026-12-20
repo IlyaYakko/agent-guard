@@ -5,16 +5,23 @@ Bundle-плагин DSH (`dsh.bundle.patch` → `cordis.patch.yml`), слуша�
 `apply_patch`, `grep`, `glob`, MCP и др.). Не использует Claude/Codex-hooks
 bridge и матчеры.
 
-Плагин вызывает установленный `agent-guard hook claude` (Claude-формат — это
-внутренний транспорт guard, а не внешний мост) и возвращает DSH:
+Плагин вызывает установленный `agent-guard hook dsh` (внутренний структурированный
+транспорт guard, не внешний мост) и возвращает DSH:
 
 - allow → `next()` (решение идёт дальше по цепочке DSH);
-- deny → `{ kind: 'deny', reason, info: { name: 'AgentGuardError', code: 'AGENT_GUARD_DENIED' } }`.
+- deny → `{ kind: 'deny', reason, info: { name: 'AgentGuardError', code: 'AGENT_GUARD_DENIED', level, rule } }`.
 
-**Fail-closed:** ошибка запуска guard, таймаут, пустой/некорректный ответ,
-ошибка политики или целостности → `deny`. Режим `enforce`/`log` задаётся
-`mode` в JSON-политике agent-guard. Плагин не отключает штатные sandbox и
-approval DSH.
+`hook dsh` отдаёт JSON `{agentGuard: {schema: 1, decision: "allow"|"deny",
+level: "allow"|"soft"|"block", rule, message}}`. `SOFT` остаётся `deny` с
+`level: "soft"` — это пауза и ack агента, а не человеческий approval; нативный
+`ask` DSH в rc не включается.
+
+**Fail-closed:** ошибка запуска guard, таймаут, отмена (`exec.signal`), пустой,
+некорректный или неструктурированный ответ, ошибка политики или целостности →
+`deny`; при таймауте/отмене дерево процессов guard завершается. Режим
+`enforce`/`log` задаётся `mode` в JSON-политике agent-guard (`log` — наблюдение,
+а не выключение guard: сбой плагина/guard всё равно даёт `deny`). Плагин не
+отключает штатные sandbox и approval DSH.
 
 Установка выполняется установщиком agent-guard:
 
@@ -30,4 +37,6 @@ sudo ./install.sh --harness dsh --dsh-profile desktop
 обёртке `agent-guard` в `cordis.patch.yml` и ставит bundle в профиль DSH
 (`dsh plugin --profile <profile> add link:<prefix>/adapters/dsh`, либо
 безопасный fallback в `package.json` + `node_modules`). После установки
-перезапусти DSH.
+перезапусти DSH. Откат: `sudo ./uninstall.sh --dry-run` → `sudo ./uninstall.sh`
+(Windows: `.\uninstall.ps1`); удаляются только bundle/ссылка agent-guard-dsh,
+чужие bundle в `package.json` сохраняются.

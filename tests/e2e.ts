@@ -102,6 +102,22 @@ check("codex apply_patch netplan deny", denyReason(r.out).includes("write-netpla
 r = hook("codex", p("shell", { command: "git status" }, "ses_codex"))
 check("codex allow git status", r.out === "", r.out)
 
+// DSH: внутренний структурированный транспорт hook dsh (block/allow/soft)
+r = hook("dsh", p("Bash", { command: "rm -rf /" }, "ses_dsh"))
+let dshVerdict = jsonOf(r.out).agentGuard
+check("dsh block structured",
+  r.code === 0 && dshVerdict?.decision === "deny" && dshVerdict?.level === "block"
+  && dshVerdict?.rule === "rm-root" && String(dshVerdict?.message ?? "").includes("BLOCK"), r.out)
+r = hook("dsh", p("Bash", { command: "git status" }, "ses_dsh"))
+dshVerdict = jsonOf(r.out).agentGuard
+check("dsh allow structured",
+  r.code === 0 && dshVerdict?.decision === "allow" && dshVerdict?.level === "allow", r.out)
+r = hook("dsh", p("Bash", { command: "reboot" }, "ses_dsh_soft"))
+dshVerdict = jsonOf(r.out).agentGuard
+check("dsh soft structured",
+  r.code === 0 && dshVerdict?.decision === "deny" && dshVerdict?.level === "soft"
+  && dshVerdict?.rule === "reboot" && String(dshVerdict?.message ?? "").includes("SOFT-BLOCK"), r.out)
+
 // Целостность: манифест → подмена политики → fail closed
 r = hook("claude", p("Bash", { command: "git status" }))
 check("integrity ok before tamper", r.out === "", r.out)

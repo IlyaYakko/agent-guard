@@ -35,6 +35,13 @@ def run(args, env=None):
     return r.returncode, r.stdout + r.stderr
 
 
+def run_uninstall(args, env=None):
+    e = env or BASE_ENV
+    r = subprocess.run(["bash", ROOT + "/uninstall.sh", *args], text=True, capture_output=True,
+                       env=e, cwd=WORKDIR)
+    return r.returncode, r.stdout + r.stderr
+
+
 def common(t):
     return ["--no-root", "--home", f"{t}/opt", "--etc", f"{t}/etc", "--bin", f"{t}/bin"]
 
@@ -343,6 +350,103 @@ try:
     check("dsh no profile warns and still copies plugin",
           rc == 0 and os.path.exists(f"{t2}/opt/adapters/dsh/lib/index.js")
           and "профиль" in out and "не найден" in out, out)
+
+    # ---------- 8. uninstall/rollback: чужие настройки сохраняются, dry-run ничего не меняет ----------
+    t = f"{BASE}/uninstall"
+    home = f"{t}/user"
+    proj = f"{t}/proj"
+    state = f"{t}/state"
+    os.makedirs(f"{home}/.claude")
+    os.makedirs(f"{home}/.gemini")
+    os.makedirs(f"{proj}/.cursor")
+    os.makedirs(f"{proj}/.opencode")
+    os.makedirs(f"{proj}/.dsh_unused", exist_ok=True)
+    dsh_pdir = f"{home}/.dsh/profiles/desktop"
+    os.makedirs(dsh_pdir)
+    with open(f"{dsh_pdir}/package.json", "w") as f:
+        json.dump({
+            "name": "dsh-profile-desktop", "private": True, "dependencies": {},
+            "dsh": {"profile": {"bundles": ["@deepseek-ai/dsh-official"]}},
+        }, f, indent=2)
+    # Claude settings — symlink на dotfiles: uninstall должен сохранить symlink и чужие ключи/хуки.
+    os.makedirs(f"{t}/dotfiles")
+    claude_target = f"{t}/dotfiles/claude-settings.json"
+    claude_orig = {
+        "model": "opus",
+        "permissions": {"allow": ["Bash(git:*)"]},
+        "hooks": {"PreToolUse": [
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": "/opt/my-shield/run hook claude", "timeout": 5}]},
+        ]},
+    }
+    open(claude_target, "w").write(json.dumps(claude_orig, indent=2) + "\n")
+    claude_settings = f"{home}/.claude/settings.json"
+    os.symlink(claude_target, claude_settings)
+    open(f"{home}/.gemini/settings.json", "w").write('{"theme": "dark"}\n')
+    env_uni = dict(BASE_ENV)
+    env_uni["XDG_STATE_HOME"] = state
+
+    rc, out = run(common(t) + ["--harness", "all", "--target-home", home, "--project", proj], env_uni)
+    check("uninstall scenario install all ok",
+          rc == 0 and os.path.exists(f"{t}/opt/src/cli.ts")
+          and os.path.exists(f"{proj}/.opencode/plugins/agent-guard.ts")
+          and os.path.exists(f"{proj}/.cursor/hooks.json")
+          and os.path.exists(f"{t}/bin/agent-guard"), out)
+    # журнал/state, который uninstall без --purge должен сохранить
+    os.makedirs(f"{state}/agent-guard/logs", exist_ok=True)
+    open(f"{state}/agent-guard/logs/guard.log", "w").write('{"test":"keep"}\n')
+
+    n_baks_before = len([x for x in os.listdir(f"{home}/.claude") if ".bak-" in x])
+    claude_before = open(claude_settings).read()
+    rc, out = run_uninstall(common(t) + ["--dry-run", "--target-home", home, "--project", proj], env_uni)
+    check("uninstall dry-run ok and changes nothing",
+          rc == 0 and "[dry-run]" in out
+          and os.path.exists(f"{t}/opt/src/cli.ts") and os.path.exists(f"{t}/bin/agent-guard")
+          and open(claude_settings).read() == claude_before
+          and len([x for x in os.listdir(f"{home}/.claude") if ".bak-" in x]) == n_baks_before, out)
+
+    rc, out = run_uninstall(common(t) + ["--target-home", home, "--project", proj], env_uni)
+    check("uninstall actual ok", rc == 0, out)
+    if rc == 0:
+        check("uninstall claude symlink preserved", os.path.islink(claude_settings)
+              and os.path.realpath(claude_settings) == os.path.realpath(claude_target), out)
+        cj = json.load(open(claude_settings))
+        c_pre = cj.get("hooks", {}).get("PreToolUse", [])
+        c_cmds = [h.get("command") for g in c_pre if isinstance(g, dict) for h in g.get("hooks", [])]
+        check("uninstall claude foreign hook and keys preserved",
+              cj.get("model") == "opus" and cj.get("permissions") == {"allow": ["Bash(git:*)"]}
+              and c_cmds == ["/opt/my-shield/run hook claude"], json.dumps(cj))
+        gj = json.load(open(f"{home}/.gemini/settings.json"))
+        check("uninstall gemini other settings preserved, guard hook removed",
+              gj.get("theme") == "dark" and "hooks" not in gj, json.dumps(gj))
+        check("uninstall opencode plugin removed",
+              not os.path.exists(f"{proj}/.opencode/plugins/agent-guard.ts"), "")
+        pj = json.load(open(f"{dsh_pdir}/package.json"))
+        check("uninstall dsh bundle removed, official preserved, link removed",
+              "agent-guard-dsh" not in pj.get("dependencies", {})
+              and pj.get("dsh", {}).get("profile", {}).get("bundles", []) == ["@deepseek-ai/dsh-official"]
+              and not os.path.lexists(f"{dsh_pdir}/node_modules/agent-guard-dsh"), json.dumps(pj))
+        check("uninstall core and bin symlink removed",
+              not os.path.exists(f"{t}/opt") and not os.path.lexists(f"{t}/bin/agent-guard"), out)
+        check("uninstall default keeps policy and state/logs",
+              os.path.exists(f"{t}/etc/policy.json") and os.path.exists(f"{t}/etc/manifest.sha256")
+              and os.path.exists(f"{state}/agent-guard/logs/guard.log"), out)
+
+    rc, out = run_uninstall(common(t) + ["--purge", "--target-home", home, "--project", proj], env_uni)
+    check("uninstall purge removes policy and state",
+          rc == 0 and not os.path.exists(f"{t}/etc") and not os.path.exists(f"{state}/agent-guard"), out)
+
+    # Битый JSON: uninstall не должен удалять ядро, пока хук не снят безопасно.
+    t_bad = f"{BASE}/uninstall_bad"
+    home_bad = f"{t_bad}/user"
+    os.makedirs(home_bad)
+    rc, out = run(common(t_bad) + ["--harness", "codex", "--target-home", home_bad])
+    bad_codex = f"{home_bad}/.codex/hooks.json"
+    check("uninstall bad-json install ok", rc == 0 and os.path.exists(bad_codex), out)
+    open(bad_codex, "w").write("{broken")
+    rc, out = run_uninstall(common(t_bad) + ["--target-home", home_bad])
+    check("uninstall broken json aborts before deleting core",
+          rc != 0 and open(bad_codex).read() == "{broken"
+          and os.path.exists(f"{t_bad}/opt/src/cli.ts") and os.path.exists(f"{t_bad}/bin/agent-guard"), out)
 
 finally:
     shutil.rmtree(BASE, ignore_errors=True)

@@ -22,15 +22,15 @@ jobs:
           bun src/cli.ts selftest
           bun src/cli.ts validate policy.example.json
           bun src/cli.ts validate policy.windows.example.json
-      - name: e2e hooks (Claude/Codex/Copilot/Cursor/Gemini) and integrity
+      - name: e2e hooks (Claude/Codex/Copilot/Cursor/Gemini/DSH transport) and integrity
         run: bun tests/e2e.ts
-      - name: native DSH plugin (tools/pre-execute simulation, fail-closed)
+      - name: native DSH plugin (tools/pre-execute simulation, signal/timeout, fail-closed)
         run: AGENT_GUARD_TEST_TMP="$RUNNER_TEMP" bun tests/dsh-plugin.ts
-      - name: install.sh scenarios
+      - name: install/uninstall scenarios
         run: |
           AGENT_GUARD_TEST_TMP="$RUNNER_TEMP" python3 tests/install-scenarios.py
       - name: Bash syntax
-        run: bash -n install.sh
+        run: bash -n install.sh && bash -n uninstall.sh
 
   windows:
     runs-on: windows-latest
@@ -97,8 +97,35 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "hook failed" }
           $j = $out | ConvertFrom-Json
           if ($j.hookSpecificOutput.permissionDecision -ne "deny") { throw "expected deny, got $out" }
+          $ucommon = @{
+            Scope = "User"; HomeDir = "$t\opt"; EtcDir = "$t\etc"; BinDir = "$t\bin"
+            TargetHome = "$t\home"; Project = "$t\proj"
+          }
+          & .\uninstall.ps1 @ucommon -DryRun
+          if ($LASTEXITCODE -ne 0) { throw "uninstall dry-run failed" }
+          if (-not (Test-Path "$t\bin\agent-guard.cmd") -or -not (Test-Path "$t\opt\src\cli.ts")) { throw "uninstall dry-run changed files" }
+          & .\uninstall.ps1 @ucommon
+          if ($LASTEXITCODE -ne 0) { throw "uninstall failed" }
+          if (Test-Path "$t\bin\agent-guard.cmd") { throw "cmd wrapper still exists after uninstall" }
+          if (Test-Path "$t\opt\src") { throw "src still exists after uninstall" }
+          if (-not (Test-Path "$t\etc\policy.json")) { throw "policy should be kept without -Purge" }
+          $claudeAfter = Get-Content -Raw -Encoding UTF8 "$t\home\.claude\settings.json" | ConvertFrom-Json
+          if ($claudeAfter.hooks.PreToolUse) {
+            $cmds = @($claudeAfter.hooks.PreToolUse | ForEach-Object { $_.hooks } | ForEach-Object { $_.command })
+            if ($cmds -match "agent-guard") { throw "claude hook still present after uninstall" }
+          }
+          $pjAfter = Get-Content -Raw -Encoding UTF8 "$t\home\.dsh\profiles\web\package.json" | ConvertFrom-Json
+          if ($pjAfter.dependencies.'agent-guard-dsh') { throw "dsh dependency still present" }
+          if (($pjAfter.dsh.profile.bundles -notcontains "@deepseek-ai/dsh-official") -or ($pjAfter.dsh.profile.bundles -contains "agent-guard-dsh")) { throw "dsh bundles wrong after uninstall" }
+          if (Test-Path "$t\home\.dsh\profiles\web\node_modules\agent-guard-dsh") { throw "dsh link still exists" }
+          $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+          if ($userPath -and (($userPath -split ';') -contains "$t\bin")) { throw "bin dir still in user PATH after uninstall" }
+          & .\uninstall.ps1 @ucommon -Purge
+          if ($LASTEXITCODE -ne 0) { throw "uninstall purge failed" }
+          if (Test-Path "$t\etc") { throw "etc still exists after purge" }
+          if (Test-Path "$t\opt") { throw "home dir still exists after purge" }
           Write-Host "windows smoke OK"
-      - name: native DSH plugin (Windows .cmd wrapper, tools/pre-execute simulation)
+      - name: native DSH plugin (Windows .cmd wrapper, signal/timeout, fail-closed)
         shell: pwsh
         run: |
           $env:AGENT_GUARD_TEST_TMP = $env:RUNNER_TEMP

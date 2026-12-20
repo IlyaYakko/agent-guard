@@ -10,8 +10,11 @@
 #
 #   -DryRun — только план, ничего не меняет.
 #   -BinaryPath — локальный agent-guard.exe; иначе берётся dist\agent-guard-windows-x64.exe,
-#                 релиз GitHub (latest/download/agent-guard-windows-x64.exe, SHA256 сверяется
-#                 с SHA256SUMS из релиза) или bun + src.
+#                 релиз GitHub (releases/download/<ReleaseTag>/agent-guard-windows-x64.exe,
+#                 SHA256 сверяется с SHA256SUMS того же тега) или bun + src.
+#   -ReleaseTag — закреплённый тег релиза/исходников (по умолчанию v0.2.3-rc.1;
+#                 можно переопределить env AGENT_GUARD_RELEASE_TAG). Все сетевые файлы
+#                 (exe, SHA256SUMS, политика, плагин) берутся из одного тега, не из main.
 #   -Sha256 — ожидаемый SHA256 локального exe (для скачанного проверяется автоматически).
 #   -DshProfile — профиль DSH; по умолчанию определяется сам: desktop → web → первый найденный.
 
@@ -31,6 +34,7 @@ param(
   [string]$Scope = "Auto",
   [string]$BinaryPath = "",
   [string]$Sha256 = "",
+  [string]$ReleaseTag = "",
   [switch]$DryRun,
   [switch]$NoRoot
 )
@@ -69,6 +73,16 @@ function Download-File([string]$url, [string]$dst) {
 function Sha256File([string]$path) {
   return (Get-FileHash -Algorithm SHA256 -Path $path).Hash.ToLower()
 }
+
+if (-not $ReleaseTag) {
+  if ($env:AGENT_GUARD_RELEASE_TAG) { $ReleaseTag = $env:AGENT_GUARD_RELEASE_TAG }
+  else { $ReleaseTag = "v0.2.3-rc.1" }
+}
+if ($ReleaseTag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$') {
+  Fail "некорректный -ReleaseTag '$ReleaseTag' (ожидается тег вида v0.2.3-rc.1)"
+}
+$RawBase = "https://raw.githubusercontent.com/IlyaYakko/agent-guard/$ReleaseTag"
+$ReleaseBase = "https://github.com/IlyaYakko/agent-guard/releases/download/$ReleaseTag"
 
 $IsAdmin = Test-Admin
 if ($Scope -eq "Auto") {
@@ -110,6 +124,7 @@ if (-not $ResolvedDshProfile -or $ResolvedDshProfile -eq "auto") {
 $DshProfileDir = Join-Path $DshProfilesDir $ResolvedDshProfile
 $DshPatchFile = Join-Path $DshProfileDir "cordis.patch.yml"
 $DshPluginDir = Join-Path $HomeDir "adapters\dsh"
+$PathMarker = Join-Path $EtcDir "path-added.txt"
 
 # --- 1. Политика ---
 $PolicyExplicit = $false
@@ -120,7 +135,7 @@ if ($Policy) {
   $PolicyFile = Join-Path $ScriptDir "policy.windows.example.json"
   if (-not (Test-Path $PolicyFile)) {
     $tmp = Join-Path $env:TEMP ("agent-guard-policy-" + [guid]::NewGuid().ToString("N") + ".json")
-    if (Download-File "https://raw.githubusercontent.com/IlyaYakko/agent-guard/main/policy.windows.example.json" $tmp) {
+    if (Download-File ($RawBase + "/policy.windows.example.json") $tmp) {
       $PolicyFile = $tmp
       [void]$TempFiles.Add($tmp)
     } else {
@@ -150,7 +165,7 @@ if ($BinaryPath) {
   }
   if (-not $ExeSource) {
     $tmpExe = Join-Path $env:TEMP ("agent-guard-windows-x64-" + [guid]::NewGuid().ToString("N") + ".exe")
-    if (Download-File "https://github.com/IlyaYakko/agent-guard/releases/latest/download/agent-guard-windows-x64.exe" $tmpExe) {
+    if (Download-File ($ReleaseBase + "/agent-guard-windows-x64.exe") $tmpExe) {
       $ExeSource = $tmpExe
       $DownloadedExe = $true
       [void]$TempFiles.Add($tmpExe)
@@ -175,7 +190,7 @@ if ($ExeSource) {
   if ($Sha256) { $ExpectedHash = $Sha256.Trim().ToLower() }
   elseif ($DownloadedExe) {
     $tmpSums = Join-Path $env:TEMP ("agent-guard-sha256sums-" + [guid]::NewGuid().ToString("N") + ".txt")
-    if (Download-File "https://github.com/IlyaYakko/agent-guard/releases/latest/download/SHA256SUMS" $tmpSums) {
+    if (Download-File ($ReleaseBase + "/SHA256SUMS") $tmpSums) {
       [void]$TempFiles.Add($tmpSums)
       foreach ($line in (Get-Content -Encoding UTF8 $tmpSums)) {
         $parts = ($line.Trim() -split '\s+', 2)
@@ -400,7 +415,7 @@ foreach ($pair in $dshPluginFiles) {
   if (-not (Test-Path $srcFile)) {
     $urlRel = $rel.Replace("\", "/")
     $tmpDl = $dstFile + ".download"
-    if (Download-File ("https://raw.githubusercontent.com/IlyaYakko/agent-guard/main/adapters/dsh/" + $urlRel) $tmpDl) { $srcFile = $tmpDl }
+    if (Download-File ($RawBase + "/adapters/dsh/" + $urlRel) $tmpDl) { $srcFile = $tmpDl }
   }
   if (Test-Path $srcFile) { Copy-Item -Force $srcFile $dstFile }
   if (Test-Path $dstFile) { [void]$installedFiles.Add($dstFile) }
@@ -471,12 +486,12 @@ function Install-Opencode([string]$proj) {
   $tplPath = Join-Path $HomeDir "adapters\opencode\plugin.template.ts"
   if (-not (Test-Path $tplPath)) {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $tplPath) | Out-Null
-    if (-not (Download-File "https://raw.githubusercontent.com/IlyaYakko/agent-guard/main/adapters/opencode/plugin.template.ts" $tplPath)) {
+    if (-not (Download-File ($RawBase + "/adapters/opencode/plugin.template.ts") $tplPath)) {
       Write-Host "   opencode: нет шаблона плагина — пропуск"; return
     }
     foreach ($sf in @("core.ts","runtime.ts")) {
       $sd = Join-Path $SrcDir $sf
-      if (-not (Test-Path $sd)) { [void](Download-File ("https://raw.githubusercontent.com/IlyaYakko/agent-guard/main/src/" + $sf) $sd) }
+      if (-not (Test-Path $sd)) { [void](Download-File ($RawBase + "/src/" + $sf) $sd) }
     }
   }
   $runtime = (Join-Path $SrcDir "runtime.ts").Replace("\", "/")
@@ -520,6 +535,8 @@ try {
   foreach ($p in $parts) { if ($p.TrimEnd('\') -ieq $BinDir.TrimEnd('\')) { $has = $true } }
   if (-not $has) {
     [Environment]::SetEnvironmentVariable("Path", (($parts + $BinDir) -join ';'), "User")
+    New-Item -ItemType Directory -Force -Path $EtcDir | Out-Null
+    Write-Utf8 $PathMarker ($BinDir + "`r`n")
     Write-Host "   PATH: добавлен $BinDir (новая консоль подхватит)"
   }
 } catch { Write-Host "   WARN: PATH не изменён: $($_.Exception.Message)" }

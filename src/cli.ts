@@ -3,6 +3,7 @@
  * agent-guard CLI.
  *
  *   agent-guard hook claude|codex|...  — PreToolUse-хук: JSON со stdin → решение (транспорт адаптеров)
+ *   agent-guard hook dsh               — внутренний структурированный транспорт DSH-плагина
  *   agent-guard ack [--session ID] <token> "<почему>"
  *   agent-guard verify                 — проверка целостности по root-манифесту
  *   agent-guard status                 — пути, политика, манифест
@@ -21,9 +22,9 @@ import {
   loadCompiledPolicy, patchTargets, verifyIntegrity, verifySummary, writeAck, type GuardPaths, type Outcome,
 } from "./runtime"
 import { compilePolicy, inspectCmd, inspectFile, inspectRead, isSafeSecretInstall, pickFilePath, asString } from "./core"
-import { mergeHooksCli, mergeDshPatchCli, removeDshPatchCli, addDshBundleCli } from "./merge"
+import { mergeHooksCli, mergeDshPatchCli, removeDshPatchCli, addDshBundleCli, removeHooksCli, removeDshBundleCli } from "./merge"
 
-const VERSION = "0.2.2"
+const VERSION = "0.2.3-rc.1"
 
 function out(s: string) { process.stdout.write(s.endsWith("\n") ? s : s + "\n") }
 function err(s: string) { process.stderr.write(s.endsWith("\n") ? s : s + "\n") }
@@ -48,9 +49,12 @@ function usage(code = 0) {
     "",
     "Команды:",
     "  hook claude|codex|copilot|cursor|gemini|opencode   обработать PreToolUse/BeforeTool JSON со stdin",
+    "  hook dsh                внутренний структурированный вердикт для DSH-плагина (JSON agentGuard)",
     "  merge-hooks <claude|codex|copilot|cursor|gemini> <file> --bin <path> [--dry-run]",
+    "  remove-hooks <claude|codex|copilot|cursor|gemini> <file> [--dry-run]   убрать только хуки agent-guard",
     "  merge-dsh-hooks <cordis.patch.yml> --remove [--dry-run]  убрать старый bridge-блок DSH",
     "  dsh-profile-add <profileDir> --link <pluginDir> [--name agent-guard-dsh] [--dry-run]",
+    "  dsh-profile-remove <profileDir> [--name agent-guard-dsh] [--dry-run]",
     "  ack [--session ID] <token> \"<почему>\"   подтвердить SOFT-операцию",
     "  verify                  проверить целостность ядра и политики",
     "  status                  показать пути, политику, манифест",
@@ -63,7 +67,23 @@ function usage(code = 0) {
   process.exit(code)
 }
 
-const HOOK_HARNESSES = ["claude", "codex", "opencode", "copilot", "cursor", "gemini"] as const
+const HOOK_HARNESSES = ["claude", "codex", "opencode", "copilot", "cursor", "gemini", "dsh"] as const
+
+/** Структурированный вердикт для нативного DSH-плагина (внутренний транспорт, не harness-хук). */
+function dshJson(outcome: Outcome) {
+  const level = outcome.level === "allow"
+    ? "allow"
+    : outcome.level === "soft" ? "soft" : "block"
+  out(JSON.stringify({
+    agentGuard: {
+      schema: 1,
+      decision: outcome.decision === "deny" ? "deny" : "allow",
+      level,
+      rule: outcome.rule ?? null,
+      message: outcome.message ?? null,
+    },
+  }))
+}
 
 function cmdHook(harness: string) {
   if (!HOOK_HARNESSES.includes(harness as any)) {
@@ -76,7 +96,9 @@ function cmdHook(harness: string) {
   try {
     payload = raw.trim() ? JSON.parse(raw) : {}
   } catch (e: any) {
-    denyJson(harness, `guard: ошибка разбора JSON хука: ${e?.message ?? e}`)
+    const message = `guard: ошибка разбора JSON хука: ${e?.message ?? e}`
+    if (harness === "dsh") dshJson({ decision: "deny", level: "block", rule: "error", message })
+    else denyJson(harness, message)
     process.exit(0)
   }
   try {
@@ -99,16 +121,27 @@ function cmdHook(harness: string) {
       }
     }
 
-    if (outcome.decision === "deny") denyJson(harness, outcome.message ?? "guard: действие запрещено")
-    else allowJson(harness)
+    if (harness === "dsh") {
+      dshJson(outcome)
+    } else if (outcome.decision === "deny") {
+      denyJson(harness, outcome.message ?? "guard: действие запрещено")
+    } else {
+      allowJson(harness)
+    }
   } catch (e: any) {
     // fail closed: ошибка хука не должна пропускать действие
-    denyJson(harness, `guard: BLOCK [error] внутренняя ошибка agent-guard (fail closed): ${String(e?.message ?? e).slice(0, 200)}`)
+    const message = `guard: BLOCK [error] внутренняя ошибка agent-guard (fail closed): ${String(e?.message ?? e).slice(0, 200)}`
+    if (harness === "dsh") dshJson({ decision: "deny", level: "block", rule: "error", message })
+    else denyJson(harness, message)
   }
   process.exit(0)
 }
 
 function denyJson(harness: string, message: string) {
+  if (harness === "dsh") {
+    out(JSON.stringify({ agentGuard: { schema: 1, decision: "deny", level: "block", rule: "error", message } }))
+    return
+  }
   if (harness === "opencode") {
     out(JSON.stringify({ effect: "deny", message }))
     return
@@ -445,6 +478,28 @@ switch (cmd) {
     }
     if (!patchFile || (!hooks && !remove)) { err("usage: agent-guard merge-dsh-hooks <cordis.patch.yml> --hooks <dsh-hooks.json> | --remove [--dry-run]"); process.exit(2) }
     process.exit(remove ? removeDshPatchCli(patchFile, dry) : mergeDshPatchCli(patchFile, hooks, dry))
+    break
+  }
+  case "remove-hooks": {
+    const [kind, file, ...rest] = args
+    let dry = false
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === "--dry-run") dry = true
+    }
+    if (!kind || !file) { err("usage: agent-guard remove-hooks <claude|codex|copilot|cursor|gemini> <file> [--dry-run]"); process.exit(2) }
+    process.exit(removeHooksCli(kind, file, dry))
+    break
+  }
+  case "dsh-profile-remove": {
+    const [profileDir, ...rest] = args
+    let name = "agent-guard-dsh"
+    let dry = false
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === "--name" && rest[i + 1]) name = rest[++i]
+      else if (rest[i] === "--dry-run") dry = true
+    }
+    if (!profileDir) { err("usage: agent-guard dsh-profile-remove <profileDir> [--name agent-guard-dsh] [--dry-run]"); process.exit(2) }
+    process.exit(removeDshBundleCli(profileDir, name, dry))
     break
   }
   case "dsh-profile-add": {
