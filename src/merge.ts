@@ -353,3 +353,107 @@ export function mergeDshPatchCli(patchFile: string, hooksPath: string, dryRun: b
     return 2
   }
 }
+
+/** Убрать старый блок моста agent-guard из cordis.patch.yml (переход на нативный плагин). */
+export function removeDshPatchFile(patchFile: string, opts: { dryRun?: boolean } = {}): MergeOutcome {
+  const dry = !!opts.dryRun
+  const exists = existsSync(patchFile)
+  if (!exists) {
+    return { code: 0, changed: false, existed: false, target: patchFile, foreign: 0, message: `   dsh: ${patchFile} нет — старый мост не найден` }
+  }
+  let raw = ""
+  try { raw = readFileSync(patchFile, "utf-8") } catch (e: any) { throw new Error(`не удалось прочитать ${patchFile}: ${e?.message ?? e}`) }
+  const b = raw.indexOf(DSH_BEGIN)
+  if (b < 0) {
+    return { code: 0, changed: false, existed: true, target: patchFile, foreign: 0, message: `   dsh: старый мост в ${patchFile} не найден` }
+  }
+  const e = raw.indexOf(DSH_END, b)
+  if (e < 0) throw new Error(`повреждённый блок agent-guard в ${patchFile}: нет завершающего маркера`)
+  let next = raw.slice(0, b) + raw.slice(e + DSH_END.length)
+  // убрать пустые строки, оставшиеся от удалённого блока (но не трогать содержимое вокруг)
+  next = next.replace(/^\n+/, "").replace(/\n{3,}/g, "\n\n").replace(/[ \t]+\n/g, "\n").trimStart()
+  if (next.trim()) next = next.replace(/\n*$/, "\n")
+  if (dry) {
+    return { code: 0, changed: true, existed: true, target: patchFile, foreign: 0, message: `   dsh: [dry-run] старый мост будет удалён из ${patchFile}` }
+  }
+  const link = lstatSync(patchFile).isSymbolicLink() ? realpathSync(patchFile) : patchFile
+  const ts = stamp()
+  let bak = `${patchFile}.bak-${ts}`
+  let i = 1
+  while (existsSync(bak)) bak = `${patchFile}.bak-${ts}-${i++}`
+  try { copyFileSync(link, bak) } catch (e: any) { throw new Error(`не удалось сделать backup ${patchFile}: ${e?.message ?? e}`) }
+  try { atomicWrite(link, next) } catch (e: any) { throw new Error(`не удалось записать ${patchFile}: ${e?.message ?? e}; файл не изменён`) }
+  return {
+    code: 0, changed: true, existed: true, target: patchFile, foreign: 0, backup: bak,
+    message: `   dsh: backup ${bak}\n   dsh: старый мост @deepseek-ai/dsh-hooks-claude-code удалён из ${patchFile} (переход на нативный плагин)`,
+  }
+}
+
+export function removeDshPatchCli(patchFile: string, dryRun: boolean): number {
+  try {
+    const r = removeDshPatchFile(patchFile, { dryRun })
+    process.stdout.write(r.message + "\n")
+    return 0
+  } catch (e: any) {
+    process.stderr.write(`   ОШИБКА: ${patchFile}: ${e?.message ?? e}; файл не изменён\n`)
+    return 2
+  }
+}
+
+// --- DeepSeek Harness: fallback-регистрация bundle-плагина в package.json профиля ---
+
+export function addDshBundleToProfile(profileDir: string, linkDir: string, name = "agent-guard-dsh", opts: { dryRun?: boolean } = {}): MergeOutcome {
+  const dry = !!opts.dryRun
+  const manifestPath = path.join(profileDir, "package.json")
+  if (!existsSync(manifestPath)) {
+    throw new Error(`профиль DSH не инициализирован: нет ${manifestPath} (открой DSH Desktop/CLI один раз)`)
+  }
+  let raw = ""
+  try { raw = readFileSync(manifestPath, "utf-8") } catch (e: any) { throw new Error(`не удалось прочитать ${manifestPath}: ${e?.message ?? e}`) }
+  let data: Json
+  try { data = JSON.parse(raw) } catch (e: any) { throw new Error(`некорректный JSON в ${manifestPath}: ${e?.message ?? e}`) }
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error(`${manifestPath}: ожидается JSON-объект`)
+  if (data.dependencies === undefined || data.dependencies === null) data.dependencies = {}
+  if (typeof data.dependencies !== "object" || Array.isArray(data.dependencies)) throw new Error(`${manifestPath}: dependencies должен быть объектом`)
+  if (data.dsh === undefined || data.dsh === null) data.dsh = {}
+  if (typeof data.dsh !== "object" || Array.isArray(data.dsh)) throw new Error(`${manifestPath}: dsh должен быть объектом`)
+  if (data.dsh.profile === undefined || data.dsh.profile === null) data.dsh.profile = {}
+  if (typeof data.dsh.profile !== "object" || Array.isArray(data.dsh.profile)) throw new Error(`${manifestPath}: dsh.profile должен быть объектом`)
+  const bundles = data.dsh.profile.bundles
+  if (bundles !== undefined && !Array.isArray(bundles)) throw new Error(`${manifestPath}: dsh.profile.bundles должен быть массивом`)
+  if (bundles !== undefined && !bundles.every((x: any) => typeof x === "string")) throw new Error(`${manifestPath}: dsh.profile.bundles должен быть массивом строк`)
+
+  const depSpec = `link:${linkDir}`
+  data.dependencies[name] = depSpec
+  if (!Array.isArray(data.dsh.profile.bundles)) data.dsh.profile.bundles = []
+  let addedBundle = false
+  if (!data.dsh.profile.bundles.includes(name)) { data.dsh.profile.bundles.push(name); addedBundle = true }
+  const next = JSON.stringify(data, null, 2) + "\n"
+  if (next === raw) {
+    return { code: 0, changed: false, existed: true, target: manifestPath, foreign: 0, message: `   dsh: профиль уже содержит ${name} (${manifestPath})` }
+  }
+  if (dry) {
+    return { code: 0, changed: true, existed: true, target: manifestPath, foreign: 0, message: `   dsh: [dry-run] будет добавлен bundle ${name} (${depSpec})${addedBundle ? " и включён в dsh.profile.bundles" : ""} в ${manifestPath}` }
+  }
+  const ts = stamp()
+  let bak = `${manifestPath}.bak-${ts}`
+  let i = 1
+  while (existsSync(bak)) bak = `${manifestPath}.bak-${ts}-${i++}`
+  try { copyFileSync(manifestPath, bak) } catch (e: any) { throw new Error(`не удалось сделать backup ${manifestPath}: ${e?.message ?? e}`) }
+  try { atomicWrite(manifestPath, next) } catch (e: any) { throw new Error(`не удалось записать ${manifestPath}: ${e?.message ?? e}; файл не изменён`) }
+  return {
+    code: 0, changed: true, existed: true, target: manifestPath, foreign: 0, backup: bak,
+    message: `   dsh: backup ${bak}\n   dsh: bundle ${name} добавлен в ${manifestPath} (${depSpec})${addedBundle ? " и включён в dsh.profile.bundles" : ""}`,
+  }
+}
+
+export function addDshBundleCli(profileDir: string, linkDir: string, name: string, dryRun: boolean): number {
+  try {
+    const r = addDshBundleToProfile(profileDir, linkDir, name || "agent-guard-dsh", { dryRun })
+    process.stdout.write(r.message + "\n")
+    return 0
+  } catch (e: any) {
+    process.stderr.write(`   ОШИБКА: ${profileDir}: ${e?.message ?? e}; файл не изменён\n`)
+    return 2
+  }
+}

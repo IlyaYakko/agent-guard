@@ -24,6 +24,8 @@ jobs:
           bun src/cli.ts validate policy.windows.example.json
       - name: e2e hooks (Claude/Codex/Copilot/Cursor/Gemini) and integrity
         run: bun tests/e2e.ts
+      - name: native DSH plugin (tools/pre-execute simulation, fail-closed)
+        run: AGENT_GUARD_TEST_TMP="$RUNNER_TEMP" bun tests/dsh-plugin.ts
       - name: install.sh scenarios
         run: |
           AGENT_GUARD_TEST_TMP="$RUNNER_TEMP" python3 tests/install-scenarios.py
@@ -49,6 +51,8 @@ jobs:
           if (Test-Path $t) { Remove-Item -Recurse -Force $t }
           New-Item -ItemType Directory -Force "$t\proj\.cursor" | Out-Null
           New-Item -ItemType Directory -Force "$t\home\.dsh\profiles\web" | Out-Null
+          $dshProfileJson = '{"name":"dsh-profile-web","private":true,"dependencies":{},"dsh":{"profile":{"bundles":["@deepseek-ai/dsh-official"]}}}'
+          [System.IO.File]::WriteAllText("$t\home\.dsh\profiles\web\package.json", $dshProfileJson, (New-Object System.Text.UTF8Encoding($false)))
           $common = @{
             Scope = "User"; HomeDir = "$t\opt"; EtcDir = "$t\etc"; BinDir = "$t\bin"
             TargetHome = "$t\home"; Project = "$t\proj"; BinaryPath = "dist\agent-guard-windows-x64.exe"
@@ -57,6 +61,8 @@ jobs:
           }
           & .\install.ps1 @common -DryRun -Harness codex
           if ($LASTEXITCODE -ne 0) { throw "dry-run failed" }
+          & .\install.ps1 @common -DryRun -Harness dsh
+          if ($LASTEXITCODE -ne 0) { throw "dsh dry-run failed" }
           & .\install.ps1 @common -Harness all
           if ($LASTEXITCODE -ne 0) { throw "install failed" }
           $must = @(
@@ -68,18 +74,33 @@ jobs:
             "$t\bin\agent-guard.cmd",
             "$t\etc\policy.json",
             "$t\etc\manifest.sha256",
-            "$t\etc\dsh-hooks.json",
-            "$t\home\.dsh\profiles\web\cordis.patch.yml"
+            "$t\opt\adapters\dsh\package.json",
+            "$t\opt\adapters\dsh\lib\index.js",
+            "$t\opt\adapters\dsh\cordis.patch.yml",
+            "$t\home\.dsh\profiles\web\node_modules\agent-guard-dsh\lib\index.js"
           )
           foreach ($f in $must) {
             if (-not (Test-Path $f)) { throw "missing $f" }
           }
-          if (-not (Select-String -Path "$t\home\.dsh\profiles\web\cordis.patch.yml" -Pattern "dsh-hooks-claude-code" -Quiet)) {
-            throw "dsh bridge not mounted"
+          if (Test-Path "$t\etc\dsh-hooks.json") { throw "legacy dsh-hooks.json must not be created" }
+          $dshPatch = Get-Content -Raw -Encoding UTF8 "$t\opt\adapters\dsh\cordis.patch.yml"
+          if ($dshPatch -notmatch "agent-guard-dsh" -or $dshPatch -notmatch "agent-guard\.cmd") {
+            throw "dsh plugin patch not rendered: $dshPatch"
           }
+          $pj = Get-Content -Raw -Encoding UTF8 "$t\home\.dsh\profiles\web\package.json" | ConvertFrom-Json
+          if ($pj.dependencies.'agent-guard-dsh' -ne ("link:" + "$t\opt\adapters\dsh")) { throw "dsh dependency missing" }
+          if ($pj.dsh.profile.bundles -notcontains "agent-guard-dsh") { throw "dsh bundle not enabled" }
+          $manifestText = Get-Content -Raw -Encoding UTF8 "$t\etc\manifest.sha256"
+          if ($manifestText -notmatch "adapters\\dsh\\lib\\index\.js") { throw "dsh plugin not in manifest" }
           $hook = '{"hook_event_name":"PreToolUse","session_id":"ses_ci","cwd":"C:/work","tool_name":"bash","tool_input":{"command":"Remove-Item -Recurse -Force C:\\\\Windows"}}'
           $out = $hook | & "$t\bin\agent-guard.cmd" hook codex
           if ($LASTEXITCODE -ne 0) { throw "hook failed" }
           $j = $out | ConvertFrom-Json
           if ($j.hookSpecificOutput.permissionDecision -ne "deny") { throw "expected deny, got $out" }
           Write-Host "windows smoke OK"
+      - name: native DSH plugin (Windows .cmd wrapper, tools/pre-execute simulation)
+        shell: pwsh
+        run: |
+          $env:AGENT_GUARD_TEST_TMP = $env:RUNNER_TEMP
+          bun tests/dsh-plugin.ts
+          if ($LASTEXITCODE -ne 0) { throw "dsh-plugin failed on windows" }

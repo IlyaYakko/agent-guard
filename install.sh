@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # install.sh — установка agent-guard на Linux и macOS (нативный Windows — install.ps1).
 # Root-owned ядро + политика + адаптеры harness (Claude Code, Codex CLI, GitHub Copilot CLI,
-# Cursor, Gemini CLI, OpenCode, DeepSeek Harness через Claude-hooks bridge). Требования: bash,
+# Cursor, Gemini CLI, OpenCode, DeepSeek Harness через нативный Cordis-плагин). Требования: bash,
 # bun >= 1.1; python3/realpath не нужны.
 #
 #   sudo ./install.sh [--harness auto|opencode|claude|codex|copilot|cursor|gemini|dsh|all|none]
-#                     [--project DIR] [--policy FILE] [--confirm-cmd 'CMD'] [--dsh-profile web]
+#                     [--project DIR] [--policy FILE] [--confirm-cmd 'CMD'] [--dsh-profile NAME]
 #                     [--home DIR] [--etc DIR] [--bin DIR] [--target-home DIR] [--no-root]
+#   Профиль DSH (desktop/web/...) определяется сам: desktop → web → первый; явно — --dsh-profile.
 #   ./install.sh --dry-run ...   показать план БЕЗ изменений (перед согласием человека)
 #
 # Ядро и политика ставятся root (только чтение агентом), манифест sha256 —
@@ -29,7 +30,7 @@ HARNESS="auto"
 PROJECT="$PWD"
 CONFIRM_CMD=""
 TARGET_HOME=""
-DSH_PROFILE="web"
+DSH_PROFILE=""
 NO_ROOT=0
 DRY_RUN=0
 
@@ -137,24 +138,93 @@ cursor_file() {
   if [ -d "$PROJECT/.cursor" ]; then echo "$PROJECT/.cursor/hooks.json"; else echo "$TARGET_HOME/.cursor/hooks.json"; fi
 }
 
-dsh_profile_dir() { echo "$TARGET_HOME/.dsh/profiles/$DSH_PROFILE"; }
-dsh_patch_file() { echo "$(dsh_profile_dir)/cordis.patch.yml"; }
-merge_dsh_patch() {
-  local patch="$1" hooks="$2" dry="$3"
-  if [ "$dry" = 1 ]; then
-    "$BUN_BIN" "$SRC_DIR/src/cli.ts" merge-dsh-hooks "$patch" --hooks "$hooks" --dry-run
-  else
-    "$BUN_BIN" "$SRC_DIR/src/cli.ts" merge-dsh-hooks "$patch" --hooks "$hooks"
-  fi
+DSH_PLUGIN_DIR="$PREFIX/adapters/dsh"
+dsh_home() {
+  if [ -n "${DSH_HOME:-}" ]; then echo "$DSH_HOME"; else echo "$TARGET_HOME/.dsh"; fi
 }
-plan_dsh() {
-  local hooks_file="$ETC_DIR/dsh-hooks.json" pdir patch
-  pdir="$(dsh_profile_dir)"; patch="$(dsh_patch_file)"
-  merge_hooks claude "$hooks_file" 1
-  if [ -d "$pdir" ]; then
-    merge_dsh_patch "$patch" "$hooks_file" 1
+resolve_dsh_profile() {
+  local root d
+  root="$(dsh_home)/profiles"
+  if [ -n "$DSH_PROFILE" ] && [ "$DSH_PROFILE" != "auto" ]; then echo "$DSH_PROFILE"; return 0; fi
+  if [ -d "$root/desktop" ]; then echo "desktop"; return 0; fi
+  if [ -d "$root/web" ]; then echo "web"; return 0; fi
+  if [ -d "$root" ]; then
+    for d in "$root"/*; do
+      if [ -d "$d" ]; then basename "$d"; return 0; fi
+    done
+  fi
+  echo "web"
+}
+DSH_PROFILE_RESOLVED="$(resolve_dsh_profile)"
+dsh_profile_dir() { echo "$(dsh_home)/profiles/$DSH_PROFILE_RESOLVED"; }
+dsh_patch_file() { echo "$(dsh_profile_dir)/cordis.patch.yml"; }
+
+render_dsh_plugin_patch() {
+  local dst="$DSH_PLUGIN_DIR/cordis.patch.yml" bin_yaml
+  bin_yaml="$(printf '%s' "$BIN_LINK" | sed "s/'/''/g")"
+  {
+    printf -- "- insert:\n"
+    printf -- "    - id: agent-guard\n"
+    printf -- "      name: agent-guard-dsh\n"
+    printf -- "      config:\n"
+    printf -- "        binPath: '%s'\n" "$bin_yaml"
+    printf -- "        timeoutMs: 15000\n"
+  } > "$dst"
+  chmod 644 "$dst" 2>/dev/null || true
+}
+
+# Подключение нативного DSH-плагина: предпочтительно `dsh plugin ... add link:`,
+# иначе безопасный fallback: package.json профиля + symlink в node_modules.
+# Также убирает старый блок Claude-hooks bridge (v0.2.1), чтобы не было двух хуков.
+install_dsh_plugin() {
+  local pdir="$1" prof="$2" plugin="$3" dry="$4" patch="$pdir/cordis.patch.yml"
+  if [ -f "$patch" ]; then
+    if [ "$dry" = 1 ]; then
+      "$BUN_BIN" "$SRC_DIR/src/cli.ts" merge-dsh-hooks "$patch" --remove --dry-run || return 1
+    else
+      "$BUN_BIN" "$SRC_DIR/src/cli.ts" merge-dsh-hooks "$patch" --remove || return 1
+      fix_owner "$patch" 2>/dev/null || true
+    fi
+  fi
+  if [ "$dry" = 1 ]; then
+    echo "   dsh: нативный плагин $plugin (bin $BIN_LINK) → профиль $prof ($pdir)"
+    "$BUN_BIN" "$SRC_DIR/src/cli.ts" dsh-profile-add "$pdir" --link "$plugin" --dry-run || return 1
+    if command -v dsh >/dev/null 2>&1; then
+      echo "   dsh: будет выполнен dsh plugin --profile $prof add link:$plugin (предпочтительно)"
+    else
+      echo "   dsh: dsh CLI не найден — fallback: запись в package.json профиля + symlink node_modules/agent-guard-dsh"
+    fi
+    return 0
+  fi
+  if command -v dsh >/dev/null 2>&1; then
+    if dsh plugin --profile "$prof" add "link:$plugin"; then
+      echo "   dsh: нативный плагин установлен: dsh plugin --profile $prof add link:$plugin"
+      return 0
+    fi
+    echo "   dsh: WARN: dsh plugin не сработал — fallback на package.json + node_modules" >&2
+  fi
+  "$BUN_BIN" "$SRC_DIR/src/cli.ts" dsh-profile-add "$pdir" --link "$plugin" || return 1
+  fix_owner "$pdir/package.json"
+  mkdir -p "$pdir/node_modules"
+  fix_owner "$pdir/node_modules" 2>/dev/null || true
+  local target="$pdir/node_modules/agent-guard-dsh"
+  if [ -e "$target" ] && [ ! -L "$target" ]; then
+    echo "   dsh: WARN: $target уже существует и не symlink — оставляю как есть" >&2
   else
-    echo "   dsh: профиль $pdir не найден — мост не будет подключён (запусти DSH или укажи --dsh-profile)"
+    ln -sfn "$plugin" "$target"
+  fi
+  echo "   dsh: плагин подключён в профиль $prof ($pdir) через fallback package.json + node_modules"
+  return 0
+}
+
+plan_dsh() {
+  local pdir
+  pdir="$(dsh_profile_dir)"
+  echo "   dsh: файлы нативного плагина → $DSH_PLUGIN_DIR (binPath: $BIN_LINK)"
+  if [ -d "$pdir" ]; then
+    install_dsh_plugin "$pdir" "$DSH_PROFILE_RESOLVED" "$DSH_PLUGIN_DIR" 1
+  else
+    echo "   dsh: профиль $pdir не найден — плагин не будет подключён (открой DSH Desktop/CLI или укажи --dsh-profile)"
   fi
 }
 
@@ -230,11 +300,15 @@ fi
 echo "== agent-guard install: $PREFIX (etc $ETC_DIR, bin $BIN_DIR); ОС $OS_NAME"
 
 # 1. Ядро и шаблоны адаптеров
-install -d -m 755 "$PREFIX" "$PREFIX/src" "$PREFIX/bin" "$PREFIX/adapters/opencode"
+install -d -m 755 "$PREFIX" "$PREFIX/src" "$PREFIX/bin" "$PREFIX/adapters/opencode" "$DSH_PLUGIN_DIR/lib"
 for f in core.ts runtime.ts cli.ts merge.ts; do
   install -m 644 "$SRC_DIR/src/$f" "$PREFIX/src/$f"
 done
 install -m 644 "$SRC_DIR/adapters/opencode/plugin.template.ts" "$PREFIX/adapters/opencode/"
+install -m 644 "$SRC_DIR/adapters/dsh/package.json" "$DSH_PLUGIN_DIR/package.json"
+install -m 644 "$SRC_DIR/adapters/dsh/lib/index.js" "$DSH_PLUGIN_DIR/lib/index.js"
+install -m 644 "$SRC_DIR/adapters/dsh/README.md" "$DSH_PLUGIN_DIR/README.md"
+render_dsh_plugin_patch
 if [ -f "$SRC_DIR/scripts/confirm-homeserver.sh" ]; then
   install -m 755 "$SRC_DIR/scripts/confirm-homeserver.sh" "$PREFIX/bin/confirm-homeserver.sh"
 fi
@@ -281,6 +355,7 @@ MANIFEST="$ETC_DIR/manifest.sha256"
   for f in "$PREFIX/bin/agent-guard" \
            "$PREFIX/src/core.ts" "$PREFIX/src/runtime.ts" "$PREFIX/src/cli.ts" "$PREFIX/src/merge.ts" \
            "$PREFIX/adapters/opencode/plugin.template.ts" \
+           "$DSH_PLUGIN_DIR/package.json" "$DSH_PLUGIN_DIR/lib/index.js" "$DSH_PLUGIN_DIR/cordis.patch.yml" \
            "$ETC_DIR/policy.json"; do
     [ -f "$f" ] && printf '%s  %s\n' "$(sha256_file "$f")" "$f"
   done
@@ -329,16 +404,14 @@ install_json_hook() {
 }
 
 install_dsh() {
-  local hooks_file="$ETC_DIR/dsh-hooks.json" pdir patch
-  pdir="$(dsh_profile_dir)"; patch="$(dsh_patch_file)"
-  merge_hooks claude "$hooks_file" 0 || return 1
-  chmod 644 "$hooks_file" 2>/dev/null || true
-  echo "   dsh: hooks-файл $hooks_file (Claude-формат, PreToolUse → hook claude)"
+  local pdir
+  pdir="$(dsh_profile_dir)"
+  rm -f "$ETC_DIR/dsh-hooks.json" 2>/dev/null || true
   if [ -d "$pdir" ]; then
-    merge_dsh_patch "$patch" "$hooks_file" 0 || return 1
-    fix_owner "$patch" 2>/dev/null || true
+    install_dsh_plugin "$pdir" "$DSH_PROFILE_RESOLVED" "$DSH_PLUGIN_DIR" 0 || return 1
+    echo "   dsh: перезапусти DSH; нативный плагин слушает tools/pre-execute (fail-closed), режим — mode в политике"
   else
-    echo "   dsh: профиль $pdir не найден — мост не подключён (запусти DSH или укажи --dsh-profile)"
+    echo "   dsh: профиль $pdir не найден — плагин скопирован в $DSH_PLUGIN_DIR, но не подключён (открой DSH Desktop/CLI или укажи --dsh-profile)"
   fi
   return 0
 }

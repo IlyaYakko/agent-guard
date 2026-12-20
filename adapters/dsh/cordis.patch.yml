@@ -1,0 +1,6 @@
+- insert:
+    - id: agent-guard
+      name: agent-guard-dsh
+      config:
+        binPath: '__AGENT_GUARD_BIN__'
+        timeoutMs: 15000

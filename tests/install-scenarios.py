@@ -248,45 +248,101 @@ try:
     open(badp, "w").write("{broken")
     rc, out = run(common(t) + ["--harness", "copilot", "--target-home", home], env)
     check("bad copilot json aborts unchanged", rc != 0 and open(badp).read() == "{broken", out)
-    # ---------- 7. DeepSeek Harness: Claude-hooks bridge + cordis.patch.yml ----------
+    # ---------- 7. DeepSeek Harness: нативный плагин (desktop auto-detect, fallback) ----------
     t = f"{BASE}/dsh"
     home = f"{t}/user"
-    os.makedirs(f"{home}/.dsh/profiles/web")
-    patch = f"{home}/.dsh/profiles/web/cordis.patch.yml"
-    open(patch, "w").write("name: base\n")
+    pdir = f"{home}/.dsh/profiles/desktop"
+    os.makedirs(pdir)
+    # В профиле уже есть свой bundle и старый мост v0.2.1 — его установщик обязан убрать.
+    with open(f"{pdir}/package.json", "w") as f:
+        json.dump({
+            "name": "dsh-profile-desktop", "private": True, "dependencies": {},
+            "dsh": {"profile": {"bundles": ["@deepseek-ai/dsh-official"]}},
+        }, f, indent=2)
+    patch = f"{pdir}/cordis.patch.yml"
+    legacy = (
+        "name: base\n\n"
+        "# >>> agent-guard dsh-hooks-claude-code >>>\n"
+        "- insert:\n"
+        "    - id: agent-guard-hooks-claude-code\n"
+        "      name: '@deepseek-ai/dsh-hooks-claude-code'\n"
+        "      config:\n"
+        "        configPath: '/old/dsh-hooks.json'\n"
+        "# <<< agent-guard dsh-hooks-claude-code <<<\n\n"
+        "custom: keep-me\n"
+    )
+    open(patch, "w").write(legacy)
     env = dict(BASE_ENV)
 
     rc, out = run(["--dry-run", "--home", f"{t}/opt", "--etc", f"{t}/etc", "--bin", f"{t}/bin",
                    "--harness", "dsh", "--target-home", home], env)
-    check("dry-run dsh ok, nothing written", rc == 0 and "[dry-run]" in out and not os.path.exists(f"{t}/etc/dsh-hooks.json")
-          and open(patch).read() == "name: base\n", out)
+    check("dry-run dsh ok, nothing written",
+          rc == 0 and "[dry-run]" in out and "нативный плагин" in out
+          and not os.path.exists(f"{t}/opt/adapters/dsh/package.json")
+          and open(patch).read() == legacy
+          and "agent-guard-dsh" not in open(f"{pdir}/package.json").read(), out)
 
     rc, out = run(common(t) + ["--harness", "dsh", "--target-home", home], env)
-    hooks = f"{t}/etc/dsh-hooks.json"
-    check("dsh install ok", rc == 0 and os.path.exists(hooks) and os.path.exists(patch), out)
-    if os.path.exists(hooks):
-        j = json.load(open(hooks))
-        pre = j.get("hooks", {}).get("PreToolUse", [])
-        check("dsh hooks file schema", any(
-            h.get("matcher") and any(H.get("command", "").endswith(" hook claude") for H in h.get("hooks", []))
-            for h in pre
-        ), json.dumps(j))
-        check("dsh hooks file readable (644)", stat.S_IMODE(os.stat(hooks).st_mode) == 0o644, oct(os.stat(hooks).st_mode))
-    if os.path.exists(patch):
-        raw = open(patch).read()
-        check("dsh patch preserves existing + mounts bridge",
-              raw.startswith("name: base\n") and "id: agent-guard-hooks-claude-code" in raw
-              and "@deepseek-ai/dsh-hooks-claude-code" in raw and f"configPath: '{hooks}'" in raw, raw)
-        rc2, out2 = run(common(t) + ["--harness", "dsh", "--target-home", home], env)
-        check("dsh rerun idempotent", rc2 == 0 and open(patch).read() == raw and "мост уже настроен" in out2, out2)
+    plugin = f"{t}/opt/adapters/dsh"
+    pkg = f"{pdir}/package.json"
+    check("dsh install ok", rc == 0 and os.path.exists(f"{plugin}/lib/index.js")
+          and os.path.exists(f"{plugin}/cordis.patch.yml"), out)
+    rendered = open(f"{plugin}/cordis.patch.yml").read() if os.path.exists(f"{plugin}/cordis.patch.yml") else ""
+    check("dsh plugin patch points to installed wrapper",
+          f"binPath: '{t}/bin/agent-guard'" in rendered and "agent-guard-dsh" in rendered
+          and "__AGENT_GUARD_BIN__" not in rendered, rendered)
+    if os.path.exists(pkg):
+        pj = json.load(open(pkg))
+        deps = pj.get("dependencies", {})
+        bundles = pj.get("dsh", {}).get("profile", {}).get("bundles", [])
+        check("dsh profile package.json: link dep + bundle enabled",
+              deps.get("agent-guard-dsh") == f"link:{plugin}"
+              and "@deepseek-ai/dsh-official" in bundles and "agent-guard-dsh" in bundles, json.dumps(pj))
+    link = f"{pdir}/node_modules/agent-guard-dsh"
+    check("dsh fallback node_modules link",
+          os.path.islink(link) and os.path.realpath(link) == os.path.realpath(plugin), link)
+    raw_patch = open(patch).read() if os.path.exists(patch) else ""
+    check("dsh legacy bridge removed, user content preserved",
+          "dsh-hooks-claude-code" not in raw_patch and raw_patch.startswith("name: base")
+          and "custom: keep-me" in raw_patch, raw_patch)
+    check("dsh old hooks.json not created", not os.path.exists(f"{t}/etc/dsh-hooks.json"), "")
+    # manifest включает файлы плагина
+    man = open(f"{t}/etc/manifest.sha256").read() if os.path.exists(f"{t}/etc/manifest.sha256") else ""
+    check("dsh plugin files in manifest",
+          f"{plugin}/package.json" in man and f"{plugin}/lib/index.js" in man and f"{plugin}/cordis.patch.yml" in man, man)
+    # повтор идемпотентен
+    pkg_before = open(pkg).read()
+    n_bak = len([x for x in os.listdir(pdir) if ".bak-" in x])
+    rc2, out2 = run(common(t) + ["--harness", "dsh", "--target-home", home], env)
+    n_bak2 = len([x for x in os.listdir(pdir) if ".bak-" in x])
+    check("dsh rerun idempotent",
+          rc2 == 0 and open(pkg).read() == pkg_before and n_bak2 == n_bak
+          and "уже содержит" in out2, out2)
 
-    # DSH profile отсутствует: hooks-файл создаётся, патч не трогается, предупреждение
+    # auto-detect: desktop рядом с web — выбран desktop
+    t_auto = f"{BASE}/dsh_auto"
+    home_auto = f"{t_auto}/user"
+    os.makedirs(f"{home_auto}/.dsh/profiles/desktop")
+    os.makedirs(f"{home_auto}/.dsh/profiles/web")
+    for prof in ("desktop", "web"):
+        with open(f"{home_auto}/.dsh/profiles/{prof}/package.json", "w") as f:
+            json.dump({"private": True, "dependencies": {},
+                       "dsh": {"profile": {"bundles": ["@deepseek-ai/dsh-official"]}}}, f)
+    rc, out = run(common(t_auto) + ["--harness", "auto", "--target-home", home_auto], env)
+    pj_desktop = json.load(open(f"{home_auto}/.dsh/profiles/desktop/package.json"))
+    pj_web = json.load(open(f"{home_auto}/.dsh/profiles/web/package.json"))
+    check("dsh auto prefers desktop profile",
+          rc == 0 and "agent-guard-dsh" in pj_desktop["dsh"]["profile"]["bundles"]
+          and "agent-guard-dsh" not in pj_web["dsh"]["profile"]["bundles"], out)
+
+    # DSH profile отсутствует: плагин скопирован, но не подключён, предупреждение
     t2 = f"{BASE}/dsh_noprofile"
     home2 = f"{t2}/user"
     os.makedirs(home2)
     rc, out = run(common(t2) + ["--harness", "dsh", "--target-home", home2], env)
-    check("dsh no profile warns and still makes hooks file",
-          rc == 0 and os.path.exists(f"{t2}/etc/dsh-hooks.json") and "профиль" in out and "не найден" in out, out)
+    check("dsh no profile warns and still copies plugin",
+          rc == 0 and os.path.exists(f"{t2}/opt/adapters/dsh/lib/index.js")
+          and "профиль" in out and "не найден" in out, out)
 
 finally:
     shutil.rmtree(BASE, ignore_errors=True)

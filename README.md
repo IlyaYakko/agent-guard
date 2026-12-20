@@ -1,11 +1,13 @@
 # agent-guard — детерминированный контроль действий LLM-агента
 
 > **Версии:** `v0.1.0` (тег `v0.1.0-linux-only`) — **Linux only (WSL)**, исходная проверенная версия.
-> `v0.2.1` (тег `v0.2.1`) — **Linux + macOS + нативный Windows без WSL** (`install.sh` / `install.ps1`,
+> `v0.2.2` (тег `v0.2.2`) — **Linux + macOS + нативный Windows без WSL** (`install.sh` / `install.ps1`,
 > `policy.windows.example.json`), адаптеры для Claude Code, Codex, GitHub Copilot CLI, Cursor,
-> Gemini CLI, OpenCode и **DeepSeek Harness (через штатный Claude-hooks bridge)**. К релизу приложены
-> self-contained бинарники и `SHA256SUMS`; Linux/macOS-тесты и Windows CI smoke зелёные; живой прогон
-> на Windows/DSH ожидается.
+> Gemini CLI, OpenCode и **DeepSeek Harness (нативный Cordis-плагин `tools/pre-execute`)**. К релизу
+> приложены self-contained бинарники и `SHA256SUMS`; Linux/macOS-тесты и Windows CI smoke зелёные;
+> живой прогон на Windows/DSH Desktop ожидается.
+> `v0.2.1` (тег `v0.2.1`) — первая попытка DSH через экспериментальный Claude-hooks bridge; заменена
+> нативным плагином в `v0.2.2`.
 
 Репозиторий: <https://github.com/IlyaYakko/agent-guard> (MIT; public).
 
@@ -23,9 +25,10 @@
 - **GitHub Copilot CLI** — `preToolUse` в `~/.copilot/hooks/agent-guard.json` (Windows: `%USERPROFILE%\.copilot\hooks\agent-guard.json`);
 - **Cursor** — `preToolUse` в `.cursor/hooks.json` (проект) или `~/.cursor/hooks.json`;
 - **Gemini CLI** — `BeforeTool` в `~/.gemini/settings.json`;
-- **DeepSeek Harness (DSH)** — штатный Hooks Bridge `@deepseek-ai/dsh-hooks-claude-code` поверх нашего
-  Claude-формата (`<etc>/dsh-hooks.json` + запись в `~/.dsh/profiles/<profile>/cordis.patch.yml`;
-  установщик: `--harness dsh` / `-Harness dsh`);
+- **DeepSeek Harness (DSH)** — нативный Cordis-плагин `adapters/dsh` (`agent-guard-dsh`) на
+  `tools/pre-execute`: без матчеров и без экспериментального Claude-hooks bridge; слушает все
+  инструменты (`pwsh`, `read`, `write`, `edit`, `apply_patch`, `grep`, `glob`, MCP и др.),
+  fail-closed; установщик: `--harness dsh` / `-Harness dsh`;
 - **другой harness** — только при наличии Claude/Codex-совместимого hooks bridge (вызывать
   `agent-guard hook claude` или `hook codex`) либо отдельного адаптера; универсального
   `agent-guard hook <любой>` нет — неизвестный harness завершается ошибкой.
@@ -111,10 +114,11 @@ cd agent-guard
 - **Cursor** — `cursor` (`.cursor/hooks.json` проекта или `~/.cursor/hooks.json`);
 - **Gemini CLI** — `gemini` (`~/.gemini/settings.json`);
 - **OpenCode** — `opencode --project DIR` (нужен `DIR/.opencode`);
-- **DeepSeek Harness** — `dsh` (Claude-hooks bridge; профиль по умолчанию `web`, другой —
-  `--dsh-profile NAME` / `-DshProfile NAME`; нужен каталог `~/.dsh/profiles/<profile>`);
+- **DeepSeek Harness** — `dsh` (нативный плагин; профиль определяется сам: `desktop` → `web` →
+  первый найденный; явно — `--dsh-profile NAME` / `-DshProfile NAME`; каталог профиля `~/.dsh/profiles/<profile>`,
+  при заданном `DSH_HOME` — `$DSH_HOME/profiles/<profile>`);
 - `auto` — ставит адаптеры для найденных harness (по каталогам `~/.claude`, `~/.codex`,
-  `~/.copilot`, `~/.cursor`/`.cursor`, `~/.gemini`, `.opencode`, `~/.dsh/profiles/<profile>` или бинарям в PATH);
+  `~/.copilot`, `~/.cursor`/`.cursor`, `~/.gemini`, `.opencode`, `~/.dsh/profiles/desktop|web|...` или бинарям в PATH);
 - `none` — только ядро/CLI/политика, без адаптеров;
 - `all` — все адаптеры (opencode — если есть `.opencode`; dsh — если есть профиль DSH).
 - В Windows-политике правила под PowerShell/cmd: `Remove-Item -Recurse`, `format`, `diskpart`,
@@ -122,26 +126,40 @@ cd agent-guard
 
 ### DeepSeek Harness (DSH)
 
-У DSH штатный Hooks Bridge `@deepseek-ai/dsh-hooks-claude-code` подключает Claude-совместимые
-`hooks.json` к `tools/pre-execute`; отдельного нативного плагина agent-guard пока нет — используется
-этот мост (он передаёт payload Claude-формата, наш `hook claude` отвечает `permissionDecision: deny`).
+Для DSH используется **свой нативный плагин** `adapters/dsh` (`agent-guard-dsh`, bundle-плагин
+Cordis с `cordis.patch.yml`) — без экспериментального `@deepseek-ai/dsh-hooks-claude-code`, без
+матчеров и без профиля, зашитого в установщике. Плагин слушает `tools/pre-execute` для **всех**
+инструментов (`pwsh`, `read`, `write`, `edit`, `apply_patch`, `grep`, `glob`, MCP и др.), передаёт
+вызов во внутренний транспорт `agent-guard hook claude` и возвращает DSH типизированный
+`PreToolDecision`: allow → `next()`, deny → `{ kind: 'deny', reason, info }`. Это тот же
+guard, но нативный перехват DSH; режим `enforce`/`log` задаётся `mode` в политике.
 
 ```bash
-# Linux/macOS: профиль по умолчанию ~/.dsh/profiles/web
+# Linux/macOS: профиль найдётся сам (desktop → web → первый); явно — --dsh-profile desktop
 sudo ./install.sh --harness dsh --policy policy.example.json
-# Windows (нужны установленный DSH и профиль, например web)
+# Windows (DSH Desktop: профиль desktop; DSH CLI — web/иной, установщик выберет сам)
 .\install.ps1 -Harness dsh -Policy policy.windows.example.json
 ```
 
 Что делает установщик:
-1. создаёт Claude-формат `<etc>/dsh-hooks.json` (`PreToolUse` → `<bin> hook claude`);
-2. монтирует `@deepseek-ai/dsh-hooks-claude-code` с `configPath` на этот файл в
-   `~/.dsh/profiles/<profile>/cordis.patch.yml` (блок с маркерами `agent-guard`, бэкап, идемпотентно;
-   если каталог профиля не найден — hooks-файл создаётся, а про монтаж печатается предупреждение);
-3. перезапусти DSH; проверка — `dsh web --dump-config | grep agent-guard` и события `hook/*` в сессии.
-   Если профиль называется не `web`, передай `--dsh-profile NAME` / `-DshProfile NAME`.
-   DSH и его sandbox/approval не заменяются: guard — дополнительный слой для инструментов,
-   проходящих через `tools/pre-execute`.
+1. копирует bundle-плагин в `<prefix>/adapters/dsh` (на Windows `C:\ProgramData\agent-guard\adapters\dsh`)
+   и подставляет в его `cordis.patch.yml` путь к установленной обёртке `agent-guard`
+   (файлы плагина входят в манифест целостности);
+2. определяет профиль DSH (`desktop` → `web` → первый; или `--dsh-profile` / `-DshProfile`) и
+   ставит bundle в профиль: предпочтительно `dsh plugin --profile <profile> add link:<plugin>`,
+   иначе безопасный fallback — зависимость `link:` и `dsh.profile.bundles` в `package.json`
+   профиля + ссылка/junction `node_modules/agent-guard-dsh` (бэкапы, идемпотентно);
+3. если в `cordis.patch.yml` остался блок старого моста `agent-guard dsh-hooks-claude-code` от
+   `v0.2.1`, он удаляется (пользовательское содержимое сохраняется, делается бэкап);
+4. перезапусти DSH. Проверка: в `package.json` профиля есть `agent-guard-dsh` в
+   `dsh.profile.bundles`; в сессии DSH инструмент `pwsh`/`write`/`apply_patch` с запрещённым
+   действием получает `BLOCK`, а в логе guard (`~/.local/state/agent-guard/logs/` или
+   `%LOCALAPPDATA%\agent-guard\logs\`) появляется запись `deny`. Если профиль не найден —
+   открой DSH один раз (создастся профиль) или передай `--dsh-profile` / `-DshProfile`.
+
+**Fail-closed:** если бинарник/обёртка guard отсутствует или не запустился, ответ пустой/некорректный,
+политика невалидна или превышен таймаут — плагин возвращает `deny`, а не пропускает вызов.
+Штатные sandbox и approval DSH при этом остаются включёнными; guard — дополнительный слой.
 
 Установщик (Linux/macOS; на Windows — аналогично в `C:\ProgramData\agent-guard`):
 1. кладёт ядро в `/opt/agent-guard` (root:root, только чтение агентом);
@@ -165,7 +183,9 @@ sudo ./install.sh --harness dsh --policy policy.example.json
 2. Проверить предпосылки: ОС, `bun` (Linux/macOS; на Windows — `agent-guard.exe` или bun), `git`,
    наличие harness (`codex --version`, `claude --version`, ...), существующие конфиги, права `sudo`/администратора.
    **Если ты сам работаешь внутри DeepSeek Harness (DSH)** — твой harness `dsh` (см. раздел
-   «DeepSeek Harness (DSH)»): ставь с `--harness dsh` / `-Harness dsh`, профиль по умолчанию `web`.
+   «DeepSeek Harness (DSH)»): ставь с `--harness dsh` / `-Harness dsh`; профиль `desktop`/`web`
+   установщик определит сам (если DSH Desktop запущен — закрой его перед установкой плагина и
+   перезапусти после).
    Чего-то нет — сказать человеку, что нужно поставить (и спросить разрешение), а не обходить.
 3. Клонировать репозиторий во временный каталог, прочитать README и `install.sh`, выбрать
    политику: `policy.example.json` — пример для homeserver AutoDeploy, поэтому скопировать
@@ -413,8 +433,14 @@ python3 tests/install-scenarios.py  # install.sh: codex/claude/copilot/cursor/ge
 Release-сборка бинарников (`agent-guard-linux-x64`, `linux-arm64`, `darwin-x64`,
 `darwin-arm64`, `windows-x64.exe`) — `.github/workflows/release.yml` (по тегу `v*`).
 
-## Статус v0.2.1 (20.12.2026)
+## Статус v0.2.2 (20.12.2026)
 
+- **v0.2.2:** нативный DSH-плагин `adapters/dsh` (`agent-guard-dsh`) на `tools/pre-execute`
+  вместо Claude-hooks bridge: все инструменты DSH (`pwsh`, `read`, `write`, `edit`, `apply_patch`,
+  `grep`, `glob`, MCP), fail-closed на ошибке/таймауте/битой политике, профиль `desktop`/`web`
+  определяется автоматически; установка через `dsh plugin ... add link:` с fallback в `package.json`
+  профиля; старый bridge-блок от v0.2.1 удаляется. Тест `tests/dsh-plugin.ts` симулирует
+  `tools/pre-execute` (deny/allow/log/fail-closed), в CI Windows smoke.
 - **v0.2.1:** исправлен `mode` — отсутствие поля = `enforce` (как README), неизвестное значение =
   ошибка `validate` (раньше молча `log`); README про «любой harness» исправлен, явно сказано, что
   SOFT-ack — не подтверждение человеком; добавлен **DeepSeek Harness** (`--harness dsh` /
@@ -433,10 +459,12 @@ Release-сборка бинарников (`agent-guard-linux-x64`, `linux-arm64
   camelCase/PascalCase payload), Cursor (`preToolUse`, `conversation_id`, `permission`/`agent_message`),
   Gemini CLI (`BeforeTool`, `decision`/`reason`), OpenCode; auto-detect и безопасное слияние
   JSON через `src/merge.ts` (сохраняет чужие ключи/хуки, бэкапы, symlink, fail-closed).
-- Тесты в CI зелёные (run на `ubuntu-latest`, `macos-latest`): `selftest`, `e2e` (включая новые
-  адаптеры), сценарии `install.sh` (codex/claude/copilot/cursor/gemini, dry-run, битый JSON,
-  symlink); `windows-latest`: сборка `agent-guard-windows-x64.exe`, smoke `install.ps1`
-  (`-DryRun`, `-Harness all`, `.cmd`-обёртка, `hook codex` → deny). Release-workflow собирает
+- Тесты в CI зелёные (run на `ubuntu-latest`, `macos-latest`): `selftest`, `e2e`, `dsh-plugin`
+  (симуляция `tools/pre-execute`: pwsh/write/edit/apply_patch/read, mode log, fail-closed),
+  сценарии `install.sh` (codex/claude/copilot/cursor/gemini/dsh, dry-run, битый JSON, symlink);
+  `windows-latest`: сборка `agent-guard-windows-x64.exe`, `dsh-plugin`, smoke `install.ps1`
+  (`-DryRun`, `-Harness all`, нативный DSH-плагин, `.cmd`-обёртка, `hook codex` → deny).
+  Release-workflow собирает
   self-contained бинарники (`bun build --compile`) под Linux/macOS/Windows.
 - **Ещё не проверено:** живой прогон установщика и хуков на реальном Windows/macOS (CI smoke
   не заменяет; следующий шаг), а также реальные harness Copilot CLI/Cursor/Gemini (форматы

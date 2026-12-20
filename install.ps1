@@ -1,10 +1,10 @@
 ﻿# install.ps1 — нативная установка agent-guard на Windows (PowerShell 5.1+),
 # без WSL. Ядро/политика — в ProgramData (Administrators/SYSTEM, Users только чтение)
 # или в LOCALAPPDATA (-Scope User). Адаптеры: Claude Code, Codex CLI, GitHub Copilot CLI,
-# Cursor, Gemini CLI, OpenCode, DeepSeek Harness (через Claude-hooks bridge).
+# Cursor, Gemini CLI, OpenCode, DeepSeek Harness (нативный Cordis-плагин tools/pre-execute).
 #
 #   .\install.ps1 [-Harness auto|opencode|claude|codex|copilot|cursor|gemini|dsh|all|none]
-#                 [-Project DIR] [-Policy FILE] [-ConfirmCmd 'CMD'] [-DshProfile web]
+#                 [-Project DIR] [-Policy FILE] [-ConfirmCmd 'CMD'] [-DshProfile NAME]
 #                 [-HomeDir DIR] [-EtcDir DIR] [-BinDir DIR] [-TargetHome DIR]
 #                 [-Scope Auto|System|User] [-BinaryPath FILE] [-Sha256 HEX] [-DryRun] [-NoRoot]
 #
@@ -13,6 +13,7 @@
 #                 релиз GitHub (latest/download/agent-guard-windows-x64.exe, SHA256 сверяется
 #                 с SHA256SUMS из релиза) или bun + src.
 #   -Sha256 — ожидаемый SHA256 локального exe (для скачанного проверяется автоматически).
+#   -DshProfile — профиль DSH; по умолчанию определяется сам: desktop → web → первый найденный.
 
 [CmdletBinding()]
 param(
@@ -21,7 +22,7 @@ param(
   [string]$Project = (Get-Location).Path,
   [string]$Policy = "",
   [string]$ConfirmCmd = "",
-  [string]$DshProfile = "web",
+  [string]$DshProfile = "",
   [string]$HomeDir = "",
   [string]$EtcDir = "",
   [string]$BinDir = "",
@@ -95,8 +96,20 @@ $ExeDest = Join-Path $BinDir "agent-guard.exe"
 $PolicyDest = Join-Path $EtcDir "policy.json"
 $ManifestDest = Join-Path $EtcDir "manifest.sha256"
 $DshHooksFile = Join-Path $EtcDir "dsh-hooks.json"
-$DshProfileDir = Join-Path $TargetHome (".dsh\profiles\" + $DshProfile)
+$DshHome = if ($env:DSH_HOME) { Resolve-FullPath $env:DSH_HOME } else { Join-Path $TargetHome ".dsh" }
+$DshProfilesDir = Join-Path $DshHome "profiles"
+$ResolvedDshProfile = $DshProfile
+if (-not $ResolvedDshProfile -or $ResolvedDshProfile -eq "auto") {
+  if (Test-Path (Join-Path $DshProfilesDir "desktop")) { $ResolvedDshProfile = "desktop" }
+  elseif (Test-Path (Join-Path $DshProfilesDir "web")) { $ResolvedDshProfile = "web" }
+  else {
+    $firstProfile = Get-ChildItem -Path $DshProfilesDir -Directory -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -First 1
+    if ($firstProfile) { $ResolvedDshProfile = $firstProfile.Name } else { $ResolvedDshProfile = "web" }
+  }
+}
+$DshProfileDir = Join-Path $DshProfilesDir $ResolvedDshProfile
 $DshPatchFile = Join-Path $DshProfileDir "cordis.patch.yml"
+$DshPluginDir = Join-Path $HomeDir "adapters\dsh"
 
 # --- 1. Политика ---
 $PolicyExplicit = $false
@@ -237,6 +250,51 @@ function Get-Targets {
 }
 $Targets = Get-Targets
 
+function Install-DshPlugin([bool]$dry) {
+  if (Test-Path $DshPatchFile) {
+    $rmArgs = @("merge-dsh-hooks", $DshPatchFile, "--remove")
+    if ($dry) { $rmArgs += "--dry-run" }
+    try { Invoke-Cli $rmArgs | Out-Null } catch { }
+    if ($LASTEXITCODE -ne 0) { Fail "не удалось проверить удаление старого bridge DSH из $DshPatchFile" }
+  }
+  if (-not (Test-Path $DshProfileDir)) {
+    Write-Host "   dsh: профиль $DshProfileDir не найден — плагин скопирован в $DshPluginDir, но не подключён (открой DSH Desktop/CLI или укажи -DshProfile)"
+    return
+  }
+  if ($dry) {
+    Write-Host "   dsh: нативный плагин $DshPluginDir (bin $BinLink) → профиль $ResolvedDshProfile ($DshProfileDir)"
+    try { Invoke-Cli @("dsh-profile-add", $DshProfileDir, "--link", $DshPluginDir, "--dry-run") | Out-Null } catch { }
+    if ($LASTEXITCODE -ne 0) { Fail "dsh-profile-add --dry-run не прошёл для $DshProfileDir" }
+    $dshCmd = Get-Command dsh -ErrorAction SilentlyContinue
+    if ($dshCmd) { Write-Host "   dsh: будет выполнен dsh plugin --profile $ResolvedDshProfile add link:$DshPluginDir (предпочтительно)" }
+    else { Write-Host "   dsh: dsh CLI не найден — fallback: package.json профиля + junction node_modules\agent-guard-dsh" }
+    return
+  }
+  $dshCmd = Get-Command dsh -ErrorAction SilentlyContinue
+  if ($dshCmd) {
+    & $dshCmd.Source plugin --profile $ResolvedDshProfile add ("link:" + $DshPluginDir)
+    if ($LASTEXITCODE -eq 0) {
+      Write-Host "   dsh: нативный плагин установлен через dsh plugin --profile $ResolvedDshProfile"
+      return
+    }
+    Write-Host "   dsh: WARN: dsh plugin не сработал — fallback на package.json + node_modules"
+  }
+  try { Invoke-Cli @("dsh-profile-add", $DshProfileDir, "--link", $DshPluginDir) | Out-Null } catch { }
+  if ($LASTEXITCODE -ne 0) { Fail "не удалось добавить bundle в $DshProfileDir\package.json" }
+  $nm = Join-Path $DshProfileDir "node_modules"
+  if (-not (Test-Path $nm)) { New-Item -ItemType Directory -Force -Path $nm | Out-Null }
+  $link = Join-Path $nm "agent-guard-dsh"
+  $existing = $null
+  if (Test-Path $link) { $existing = Get-Item -Force $link -ErrorAction SilentlyContinue }
+  if ($existing -and -not ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    Write-Host "   dsh: WARN: $link уже существует и не ссылка — оставляю как есть"
+  } else {
+    if ($existing) { Remove-Item -Force $link -ErrorAction SilentlyContinue }
+    New-Item -ItemType Junction -Path $link -Target $DshPluginDir -ErrorAction Stop | Out-Null
+  }
+  Write-Host "   dsh: плагин подключён в профиль $ResolvedDshProfile ($DshProfileDir) через fallback"
+}
+
 if ($DryRun) {
   Write-Host "== agent-guard dry-run (изменения НЕ вносятся): $HomeDir (etc $EtcDir, bin $BinDir); scope $Scope"
   Write-Host "   CLI: $CliPath ($CliKind); bun: $BunPath"
@@ -246,16 +304,10 @@ if ($DryRun) {
     Write-Host "   политика: $PolicyFile -> $PolicyDest"
   }
   if ($ConfirmCmd) { Write-Host "   confirm_cmd: $ConfirmCmd" }
+  if ($Targets -contains "dsh") { Write-Host "   dsh: файлы нативного плагина → $DshPluginDir (binPath: $BinLink)" }
   foreach ($name in $Targets) {
     if ($name -eq "dsh") {
-      try { Invoke-Cli @("merge-hooks", "claude", $DshHooksFile, "--bin", $BinLink, "--dry-run") | Out-Null } catch { }
-      if ($LASTEXITCODE -ne 0) { Fail "merge-hooks --dry-run не прошёл для dsh" }
-      if (Test-Path $DshProfileDir) {
-        try { Invoke-Cli @("merge-dsh-hooks", $DshPatchFile, "--hooks", $DshHooksFile, "--dry-run") | Out-Null } catch { }
-        if ($LASTEXITCODE -ne 0) { Fail "merge-dsh-hooks --dry-run не прошёл для dsh" }
-      } else {
-        Write-Host "   dsh: профиль $DshProfileDir не найден — мост не будет подключён (запусти DSH или укажи -DshProfile)"
-      }
+      Install-DshPlugin $true
       continue
     }
     if ($name -eq "opencode") {
@@ -334,6 +386,38 @@ if (-not (Test-Path $tplDest)) {
 }
 if (Test-Path $tplDest) { [void]$installedFiles.Add($tplDest) }
 
+# Нативный DSH-плагин (bundle): package.json + lib/index.js + cordis.patch.yml с путём к обёртке
+$DshPluginLib = Join-Path $DshPluginDir "lib"
+New-Item -ItemType Directory -Force -Path $DshPluginLib | Out-Null
+$dshPluginFiles = @(
+  @("package.json", (Join-Path $DshPluginDir "package.json")),
+  @("lib\index.js", (Join-Path $DshPluginLib "index.js")),
+  @("README.md", (Join-Path $DshPluginDir "README.md"))
+)
+foreach ($pair in $dshPluginFiles) {
+  $rel = $pair[0]; $dstFile = $pair[1]
+  $srcFile = Join-Path $ScriptDir ("adapters\dsh\" + $rel)
+  if (-not (Test-Path $srcFile)) {
+    $urlRel = $rel.Replace("\", "/")
+    $tmpDl = $dstFile + ".download"
+    if (Download-File ("https://raw.githubusercontent.com/IlyaYakko/agent-guard/main/adapters/dsh/" + $urlRel) $tmpDl) { $srcFile = $tmpDl }
+  }
+  if (Test-Path $srcFile) { Copy-Item -Force $srcFile $dstFile }
+  if (Test-Path $dstFile) { [void]$installedFiles.Add($dstFile) }
+}
+$dshBinYaml = $BinLink.Replace("'", "''")
+$dshPatchText = @(
+  "- insert:",
+  "    - id: agent-guard",
+  "      name: agent-guard-dsh",
+  "      config:",
+  "        binPath: '$dshBinYaml'",
+  "        timeoutMs: 15000"
+) -join "`n"
+$DshRenderedPatch = Join-Path $DshPluginDir "cordis.patch.yml"
+Write-Utf8 $DshRenderedPatch ($dshPatchText + "`n")
+[void]$installedFiles.Add($DshRenderedPatch)
+
 # Обёртка .cmd с фиксированными путями (не зависит от env агента)
 $wrapper = @(
   "@echo off",
@@ -408,14 +492,10 @@ function Install-Opencode([string]$proj) {
 
 foreach ($name in $Targets) {
   if ($name -eq "dsh") {
-    try { Invoke-Cli @("merge-hooks", "claude", $DshHooksFile, "--bin", $BinLink) | Out-Null } catch { }
-    if ($LASTEXITCODE -ne 0) { Fail "не удалось создать $DshHooksFile" }
-    Write-Host "   dsh: hooks-файл $DshHooksFile (Claude-формат, PreToolUse → hook claude)"
+    Install-DshPlugin $false
+    Remove-Item -Force $DshHooksFile -ErrorAction SilentlyContinue
     if (Test-Path $DshProfileDir) {
-      try { Invoke-Cli @("merge-dsh-hooks", $DshPatchFile, "--hooks", $DshHooksFile) | Out-Null } catch { }
-      if ($LASTEXITCODE -ne 0) { Fail "не удалось настроить мост DSH в $DshPatchFile" }
-    } else {
-      Write-Host "   dsh: профиль $DshProfileDir не найден — мост не подключён (запусти DSH или укажи -DshProfile)"
+      Write-Host "   dsh: перезапусти DSH; нативный плагин слушает tools/pre-execute (fail-closed), режим — mode в политике"
     }
     continue
   }

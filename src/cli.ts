@@ -2,7 +2,7 @@
 /**
  * agent-guard CLI.
  *
- *   agent-guard hook claude|codex|...  — PreToolUse-хук: JSON со stdin → решение
+ *   agent-guard hook claude|codex|...  — PreToolUse-хук: JSON со stdin → решение (транспорт адаптеров)
  *   agent-guard ack [--session ID] <token> "<почему>"
  *   agent-guard verify                 — проверка целостности по root-манифесту
  *   agent-guard status                 — пути, политика, манифест
@@ -21,9 +21,9 @@ import {
   loadCompiledPolicy, patchTargets, verifyIntegrity, verifySummary, writeAck, type GuardPaths, type Outcome,
 } from "./runtime"
 import { compilePolicy, inspectCmd, inspectFile, inspectRead, isSafeSecretInstall, pickFilePath, asString } from "./core"
-import { mergeHooksCli, mergeDshPatchCli } from "./merge"
+import { mergeHooksCli, mergeDshPatchCli, removeDshPatchCli, addDshBundleCli } from "./merge"
 
-const VERSION = "0.2.1"
+const VERSION = "0.2.2"
 
 function out(s: string) { process.stdout.write(s.endsWith("\n") ? s : s + "\n") }
 function err(s: string) { process.stderr.write(s.endsWith("\n") ? s : s + "\n") }
@@ -49,6 +49,8 @@ function usage(code = 0) {
     "Команды:",
     "  hook claude|codex|copilot|cursor|gemini|opencode   обработать PreToolUse/BeforeTool JSON со stdin",
     "  merge-hooks <claude|codex|copilot|cursor|gemini> <file> --bin <path> [--dry-run]",
+    "  merge-dsh-hooks <cordis.patch.yml> --remove [--dry-run]  убрать старый bridge-блок DSH",
+    "  dsh-profile-add <profileDir> --link <pluginDir> [--name agent-guard-dsh] [--dry-run]",
     "  ack [--session ID] <token> \"<почему>\"   подтвердить SOFT-операцию",
     "  verify                  проверить целостность ядра и политики",
     "  status                  показать пути, политику, манифест",
@@ -435,12 +437,28 @@ switch (cmd) {
     const [patchFile, ...rest] = args
     let hooks = ""
     let dry = false
+    let remove = false
     for (let i = 0; i < rest.length; i++) {
       if (rest[i] === "--hooks" && rest[i + 1]) hooks = rest[++i]
       else if (rest[i] === "--dry-run") dry = true
+      else if (rest[i] === "--remove") remove = true
     }
-    if (!patchFile || !hooks) { err("usage: agent-guard merge-dsh-hooks <cordis.patch.yml> --hooks <dsh-hooks.json> [--dry-run]"); process.exit(2) }
-    process.exit(mergeDshPatchCli(patchFile, hooks, dry))
+    if (!patchFile || (!hooks && !remove)) { err("usage: agent-guard merge-dsh-hooks <cordis.patch.yml> --hooks <dsh-hooks.json> | --remove [--dry-run]"); process.exit(2) }
+    process.exit(remove ? removeDshPatchCli(patchFile, dry) : mergeDshPatchCli(patchFile, hooks, dry))
+    break
+  }
+  case "dsh-profile-add": {
+    const [profileDir, ...rest] = args
+    let link = ""
+    let name = "agent-guard-dsh"
+    let dry = false
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === "--link" && rest[i + 1]) link = rest[++i]
+      else if (rest[i] === "--name" && rest[i + 1]) name = rest[++i]
+      else if (rest[i] === "--dry-run") dry = true
+    }
+    if (!profileDir || !link) { err("usage: agent-guard dsh-profile-add <profileDir> --link <pluginDir> [--name agent-guard-dsh] [--dry-run]"); process.exit(2) }
+    process.exit(addDshBundleCli(profileDir, link, name, dry))
     break
   }
   case "ack": cmdAck(args); break
