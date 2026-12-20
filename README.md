@@ -1,9 +1,10 @@
 # agent-guard — детерминированный контроль действий LLM-агента
 
 > **Версии:** `v0.1.0` (тег `v0.1.0-linux-only`) — **Linux only (WSL)**, исходная проверенная версия.
-> Текущая ветка `main` (`v0.2.0`, в разработке) добавляет **Linux + macOS** (`install.sh`) и
-> **нативный Windows без WSL** (`install.ps1`, `policy.windows.example.json`), а также адаптеры
-> для топ-5 harness. Linux-тесты зелёные; живой прогон на Windows ожидается.
+> `v0.2.0` (тег `v0.2.0`) — **Linux + macOS + нативный Windows без WSL** (`install.sh` / `install.ps1`,
+> `policy.windows.example.json`), адаптеры для топ-5 harness (Claude Code, Codex, GitHub Copilot CLI,
+> Cursor, Gemini CLI, OpenCode). К релизу приложены self-contained бинарники; Linux/macOS-тесты и
+> Windows CI smoke зелёные; живой прогон на Windows ожидается.
 
 Репозиторий: <https://github.com/IlyaYakko/agent-guard> (MIT; public).
 
@@ -373,6 +374,9 @@ Release-сборка бинарников (`agent-guard-linux-x64`, `linux-arm64
 
 ## Статус v0.2.0 (20.12.2026)
 
+- **Релиз `v0.2.0` (20.12.2026):** к GitHub Release приложены бинарники `agent-guard-linux-x64`,
+  `agent-guard-linux-arm64`, `agent-guard-darwin-x64`, `agent-guard-darwin-arm64`,
+  `agent-guard-windows-x64.exe`; `install.ps1` скачивает Windows exe из `releases/latest`.
 - `v0.1.0` помечен как **Linux only** (тег/release `v0.1.0-linux-only`).
 - Кроссплатформенность: `install.sh` работает на Linux и macOS (bash 3.2+, без `python3`
   и GNU `realpath`); добавлен нативный `install.ps1` (PowerShell 5.1+, ACL через SIDs,
@@ -383,12 +387,15 @@ Release-сборка бинарников (`agent-guard-linux-x64`, `linux-arm64
   camelCase/PascalCase payload), Cursor (`preToolUse`, `conversation_id`, `permission`/`agent_message`),
   Gemini CLI (`BeforeTool`, `decision`/`reason`), OpenCode; auto-detect и безопасное слияние
   JSON через `src/merge.ts` (сохраняет чужие ключи/хуки, бэкапы, symlink, fail-closed).
-- Тесты на Linux зелёные: `selftest`, `e2e` (включая новые адаптеры), сценарии `install.sh`
-  (codex/claude/copilot/cursor/gemini, dry-run, битый JSON, symlink); release-workflow
-  собирает self-contained бинарники (`bun build --compile`) под Linux/macOS/Windows.
-- **Ещё не проверено:** живой прогон установщика и хуков на Windows/macOS (следующий шаг),
-  а также реальные harness Copilot CLI/Cursor/Gemini (форматы сверены с документацией
-  20.12.2026; у Cursor сайт отдавал 403 — схема из кэша/вторичных источников).
+- Тесты в CI зелёные (run на `ubuntu-latest`, `macos-latest`): `selftest`, `e2e` (включая новые
+  адаптеры), сценарии `install.sh` (codex/claude/copilot/cursor/gemini, dry-run, битый JSON,
+  symlink); `windows-latest`: сборка `agent-guard-windows-x64.exe`, smoke `install.ps1`
+  (`-DryRun`, `-Harness all`, `.cmd`-обёртка, `hook codex` → deny). Release-workflow собирает
+  self-contained бинарники (`bun build --compile`) под Linux/macOS/Windows.
+- **Ещё не проверено:** живой прогон установщика и хуков на реальном Windows/macOS (CI smoke
+  не заменяет; следующий шаг), а также реальные harness Copilot CLI/Cursor/Gemini (форматы
+  сверены с документацией 20.12.2026; у Cursor сайт отдавал 403 — схема из кэша/вторичных
+  источников).
 - Прежние заметки v0.1.0: установлен на homeserver (root-owned `/opt/agent-guard`,
   `/etc/agent-guard`, `/usr/local/bin/agent-guard`); живой OpenCode пока на прототипе
   `.opencode/plugins/guard.ts`; живой прогон в Claude Code/Codex не выполнялся.
