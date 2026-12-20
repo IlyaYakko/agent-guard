@@ -56,8 +56,8 @@ normalize_path() {
     (cd -P -- "$p" >/dev/null 2>&1 && pwd -P)
     return 0
   fi
-  d="$(dirname -- "$p")"
-  b="$(basename -- "$p")"
+  d="$(dirname "$p")"
+  b="$(basename "$p")"
   if [ -d "$d" ]; then
     printf '%s/%s\n' "$(cd -P -- "$d" >/dev/null 2>&1 && pwd -P)" "$b"
   else
@@ -116,7 +116,7 @@ sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum -- "$1" | awk '{print $1}'
   else
-    shasum -a 256 -- "$1" | awk '{print $1}'
+    shasum -a 256 "$1" | awk '{print $1}'
   fi
 }
 
@@ -291,7 +291,7 @@ install_opencode() {
 
 install_json_hook() {
   local kind="$1" file="$2" dir
-  dir="$(dirname -- "$file")"
+  dir="$(dirname "$file")"
   mkdir -p "$dir"
   fix_owner "$dir"
   merge_hooks "$kind" "$file" 0 || return 1

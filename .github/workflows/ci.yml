@@ -48,9 +48,11 @@ jobs:
           $t = Join-Path $env:RUNNER_TEMP "ag-test"
           if (Test-Path $t) { Remove-Item -Recurse -Force $t }
           New-Item -ItemType Directory -Force "$t\proj\.cursor" | Out-Null
-          $common = @("-Scope","User","-HomeDir","$t\opt","-EtcDir","$t\etc","-BinDir","$t\bin",
-                      "-TargetHome","$t\home","-Project","$t\proj","-BinaryPath","dist\agent-guard-windows-x64.exe",
-                      "-Policy","policy.windows.example.json")
+          $common = @{
+            Scope = "User"; HomeDir = "$t\opt"; EtcDir = "$t\etc"; BinDir = "$t\bin"
+            TargetHome = "$t\home"; Project = "$t\proj"; BinaryPath = "dist\agent-guard-windows-x64.exe"
+            Policy = "policy.windows.example.json"
+          }
           & .\install.ps1 @common -DryRun -Harness codex
           if ($LASTEXITCODE -ne 0) { throw "dry-run failed" }
           & .\install.ps1 @common -Harness all

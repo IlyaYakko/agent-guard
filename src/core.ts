@@ -673,7 +673,7 @@ export function inspectCmd(cmd: string, policy: CompiledPolicy): Verdict {
  * относительные от каталога проекта, `..`, двойные слэши, обратные слэши,
  * симлинки (включая существующий родитель для ещё не созданного файла).
  */
-export function normPath(p: string, base: string): string {
+export function normPath(p: string, base: string, resolve = true): string {
   let s = String(p ?? "").trim()
   if (!s) return s
   for (let k = 0; k < 2; k++) {
@@ -696,7 +696,7 @@ export function normPath(p: string, base: string): string {
     s = path.resolve(base, s)
   }
   if (!winAbs) s = path.normalize(s).replace(/\\/g, "/")
-  if (!winAbs || process.platform === "win32") {
+  if (resolve && (!winAbs || process.platform === "win32")) {
     try {
       let cur = s
       const tail: string[] = []
@@ -716,18 +716,27 @@ export function normPath(p: string, base: string): string {
   return s.replace(/\\/g, "/")
 }
 
+// Правила пишутся на логические пути (/etc/shadow), а realpath на macOS ведёт
+// /etc → /private/etc. Проверяем оба варианта: логический и разрешённый symlink'и,
+// иначе правило на /etc/shadow не срабатывает на macOS, а symlink-обход — на Linux.
+function pathVariants(file: string, base: string): string[] {
+  const logical = normPath(file, base, false)
+  const resolved = normPath(file, base, true)
+  return logical === resolved ? [resolved] : [logical, resolved]
+}
+
 export function inspectFile(file: string, policy: CompiledPolicy, base: string): Verdict {
-  const norm = normPath(file, base)
-  for (const r of policy.fileBlock) if (r.re.test(norm)) return { level: "block" as const, rule: r, path: norm }
-  for (const r of policy.fileSoft) if (r.re.test(norm)) return { level: "soft" as const, rule: r, path: norm }
-  return { level: "allow" as const, rule: undefined, path: norm }
+  const variants = pathVariants(file, base)
+  for (const norm of variants) for (const r of policy.fileBlock) if (r.re.test(norm)) return { level: "block" as const, rule: r, path: norm }
+  for (const norm of variants) for (const r of policy.fileSoft) if (r.re.test(norm)) return { level: "soft" as const, rule: r, path: norm }
+  return { level: "allow" as const, rule: undefined, path: variants[variants.length - 1] }
 }
 
 export function inspectRead(file: string, policy: CompiledPolicy, base: string): Verdict {
-  const norm = normPath(file, base)
-  for (const r of policy.readBlock) if (r.re.test(norm)) return { level: "block" as const, rule: r, path: norm }
-  for (const r of policy.readSoft) if (r.re.test(norm)) return { level: "soft" as const, rule: r, path: norm }
-  return { level: "allow" as const, rule: undefined, path: norm }
+  const variants = pathVariants(file, base)
+  for (const norm of variants) for (const r of policy.readBlock) if (r.re.test(norm)) return { level: "block" as const, rule: r, path: norm }
+  for (const norm of variants) for (const r of policy.readSoft) if (r.re.test(norm)) return { level: "soft" as const, rule: r, path: norm }
+  return { level: "allow" as const, rule: undefined, path: variants[variants.length - 1] }
 }
 
 export function nowIso() {
