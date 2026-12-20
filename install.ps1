@@ -163,14 +163,14 @@ if ($LASTEXITCODE -ne 0) { Fail "политика не прошла validate: $P
 $AllNames = @("claude","codex","copilot","cursor","gemini")
 function Get-HarnessFiles([string]$name) {
   switch ($name) {
-    "claude"  { return ,(Join-Path $TargetHome ".claude\settings.json") }
-    "codex"   { return ,(Join-Path $TargetHome ".codex\hooks.json") }
-    "copilot" { return ,(Join-Path $TargetHome ".copilot\hooks\agent-guard.json") }
+    "claude"  { return (Join-Path $TargetHome ".claude\settings.json") }
+    "codex"   { return (Join-Path $TargetHome ".codex\hooks.json") }
+    "copilot" { return (Join-Path $TargetHome ".copilot\hooks\agent-guard.json") }
     "cursor"  {
-      if (Test-Path (Join-Path $Project ".cursor")) { return ,(Join-Path $Project ".cursor\hooks.json") }
-      return ,(Join-Path $TargetHome ".cursor\hooks.json")
+      if (Test-Path (Join-Path $Project ".cursor")) { return (Join-Path $Project ".cursor\hooks.json") }
+      return (Join-Path $TargetHome ".cursor\hooks.json")
     }
-    "gemini"  { return ,(Join-Path $TargetHome ".gemini\settings.json") }
+    "gemini"  { return (Join-Path $TargetHome ".gemini\settings.json") }
   }
   return @()
 }
@@ -211,7 +211,7 @@ if ($DryRun) {
       else { Write-Host "   opencode: нет $Project\.opencode — пропуск" }
       continue
     }
-    $file = (Get-HarnessFiles $name)[0]
+    $file = @(Get-HarnessFiles $name) | Select-Object -First 1
     try { Invoke-Cli @("merge-hooks", $name, $file, "--bin", $BinLink, "--dry-run") | Out-Null }
     catch { }
     if ($LASTEXITCODE -ne 0) { Fail "merge-hooks --dry-run не прошёл для $name" }
@@ -356,7 +356,8 @@ function Install-Opencode([string]$proj) {
 
 foreach ($name in $Targets) {
   if ($name -eq "opencode") { Install-Opencode $Project; continue }
-  $file = (Get-HarnessFiles $name)[0]
+  $file = @(Get-HarnessFiles $name) | Select-Object -First 1
+  if (-not $file) { Fail "неизвестный harness: $name" }
   $dir = Split-Path -Parent $file
   if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
   try { Invoke-Cli @("merge-hooks", $name, $file, "--bin", $BinLink) | Out-Null } catch { }
