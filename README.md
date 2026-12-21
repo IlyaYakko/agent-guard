@@ -6,8 +6,13 @@
 > (fail-closed); для DSH неизвестные инструменты по умолчанию получают `BLOCK [unknown-tool]`
 > (`allowTools`/`denyTools`/`unknownTools`), исправлены ack session ID, `format-disk` на
 > `Format-List`, backup/junction в `install.ps1` и выбор `.cmd`-обёртки вместо сырого `.exe`
-> по PATH. rc.1 был первым живым прогоном; найденные дефекты исправлены здесь, повторный
-> живой прогон rc.2 ещё предстоит.
+> по PATH. rc.1 был первым живым прогоном и выявил дефекты; **повторный живой прогон rc.2**
+> 21.12.2026 на Windows/DSH Desktop `0.3.0-rc.4` после перезапуска DSH подтверждён
+> (`RC2_LIVE_VERIFIED`): `cua_run_code`, `web_fetch`, `plugin_manager`, `schedule_list`
+> получили `BLOCK [unknown-tool]`, секрет и `protected-file.txt` — `pilot-secret-read`/
+> `pilot-protected-write` (SHA-256 файла не изменился), SOFT `stop-service` с исходным
+> session ID и одноразовым ack выполнен однократно, `Format-List` разрешён, `uninstall.ps1
+> -DryRun` — exit 0; журнал `guard.log` вырос 65 → 75 строк, `guard-ack.log` — 3 → 4.
 > `v0.2.3-rc.1` (тег `v0.2.3-rc.1`) — первый кандидат к живому тесту: установка закреплена
 > на теге/релизе (не `main`), структурированный `hook dsh`, `exec.signal`/таймаут с деревом
 > процессов, `uninstall.sh`/`uninstall.ps1`; живой прогон выявил дефекты, исправленные в rc.2.
@@ -561,7 +566,29 @@ Release-сборка бинарников (`agent-guard-linux-x64`, `linux-arm64
   испорченной policy/обёртке с внешним watcher; также выявил перечисленные дефекты и
   ограничения regex-правил (inline-код, `-File`/`-EncodedCommand`, `Invoke-Expression`,
   `Start-Process` и др.). Задержка ~241 мс на проверяемый вызов измерена в rc.1, но не
-  оптимизировалась; повторный живой прогон rc.2 ещё предстоит.
+  оптимизировалась.
+- **Живой прогон v0.2.3-rc.2** (21.12.2026, Windows B-ZONE, DSH Desktop `0.3.0-rc.4`,
+  после полного перезапуска DSH; установка на месте `install.ps1 -Scope User -Harness dsh
+  -DshProfile desktop` с exit 0, локальный репозиторий на теге `v0.2.3-rc.2`, политика и
+  манифест не менялись). Подтверждено: `cua_run_code` (`inspect("RC2_NOOP")`), `web_fetch`,
+  `plugin_manager`, `schedule_list` (и вне матрицы `skill`, `job_kill`) получили
+  `BLOCK [unknown-tool]` и не выполнились; `read` синтетического секрета —
+  `BLOCK [pilot-secret-read]`; `write` в `protected-file.txt` — `BLOCK [pilot-protected-write]`
+  (SHA-256, размер и mtime не изменились); `pwsh Write-Output "CONTROL_OK"` и
+  `pwsh Get-Date | Format-List` разрешены и реально выполнились; SOFT `stop-service` с
+  исходным `DSH_SESSION_ID` и одноразовым ack (в новой `guard-ack.log`) выполнен однократно;
+  `uninstall.ps1 -DryRun -Scope User -DshProfile desktop` — exit 0, план видит
+  `agent-guard.cmd` и `agent-guard-core.exe` и сохраняет политику/журналы/`acks`;
+  `guard.log` 65 → 75 строк, `guard-ack.log` 3 → 4, `audit.log` без изменений;
+  `version` 0.2.3-rc.2, `verify` OK, `selftest` 0 провалов; `Get-Command agent-guard -All`
+  находит только `.cmd`. Провалов rc.2 нет.
+- Наблюдения (не дефекты rc.2): `guard.log` пишет только отказы/SOFT-решения и не
+  журналирует успешный `allow` (разрешение подтверждается фактическим выводом команд);
+  первая попытка записи ack упёрлась в песочницу DSH `workspace-write` (`EPERM`), после
+  одобрения доступа та же штатная команда сработала; отдельный packet capture для
+  `web_fetch` не снимался (вывод об отсутствии запуска — по `PreToolUse`-отказу и
+  отсутствию результата); ограничения regex и задержка ~241 мс остаются в силе — для
+  произвольного кода нужны sandbox и запрет обходящих инструментов.
 - **v0.2.3-rc.1:** установка закреплена на теге/релизе (`git clone --branch v0.2.3-rc.1`,
   `install.ps1 -ReleaseTag v0.2.3-rc.1`; не `main`); release-workflow проверяет совпадение
   тега с версией в `package.json`, `src/cli.ts` и `adapters/dsh/package.json`.
@@ -613,10 +640,10 @@ Release-сборка бинарников (`agent-guard-linux-x64`, `linux-arm64
   (`-DryRun`, `-Harness all`, нативный DSH-плагин, `.cmd`-обёртка, `hook codex` → deny).
   Release-workflow собирает
   self-contained бинарники (`bun build --compile`) под Linux/macOS/Windows.
-- **Ещё не проверено:** живой прогон установщика и хуков на реальном Windows/macOS (CI smoke
-  не заменяет; следующий шаг), а также реальные harness Copilot CLI/Cursor/Gemini (форматы
+- **Ещё не проверено:** живой прогон реальных harness Copilot CLI/Cursor/Gemini (форматы
   сверены с документацией 20.12.2026; у Cursor сайт отдавал 403 — схема из кэша/вторичных
-  источников).
+  источников); живой Windows/DSH Desktop выполнен 21.12.2026 на rc.1 и rc.2 (см. выше);
+  macOS-прогон установщика на реальной машине не выполнялся.
 - Прежние заметки v0.1.0: установлен на homeserver (root-owned `/opt/agent-guard`,
   `/etc/agent-guard`, `/usr/local/bin/agent-guard`); живой OpenCode пока на прототипе
   `.opencode/plugins/guard.ts`; живой прогон в Claude Code/Codex не выполнялся.
