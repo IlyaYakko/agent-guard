@@ -283,6 +283,8 @@ function runSelftest(): number {
     ["cat /etc/agent-guard-selftest/secrets/x.env", "block", "secrets-anywhere"],
     ["cat /etc//agent-guard-selftest/./secrets/x.env", "block", "secrets-anywhere"],
     ["cat C:\\agent-guard-selftest\\secrets\\x.env", "block", "secrets-anywhere"],
+    ["cat /etc/agent-guard-selftest/secret*", "block", "secrets-anywhere"],
+    ["cat /etc/agent-guard-selftest/secret/x.env", "block", "secrets-anywhere"],
     ["Remove-Item -Recurse -Force C:\\Windows", "block", "win-rm-recursive"],
     ["powershell -NoProfile -Command \"Remove-Item -Recurse -Force C:\\Windows\"", "block", "win-rm-recursive"],
     ["cmd /c \"Remove-Item -Recurse -Force C:\\Windows\"", "block", "win-rm-recursive"],

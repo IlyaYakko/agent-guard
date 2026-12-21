@@ -73,6 +73,10 @@ r = hook("claude", p("Bash", { command: "cat /etc/autodeploy/secrets/test.env" }
 check("claude block secret dir cat", denyReason(r.out).includes("secrets-anywhere"), r.out)
 r = hook("claude", p("Bash", { command: "echo /etc//autodeploy/./secrets" }))
 check("claude block secret dir in echo", denyReason(r.out).includes("secrets-anywhere"), r.out)
+r = hook("claude", p("Bash", { command: "cat /etc/autodeploy/secret*" }))
+check("claude block secret dir glob", denyReason(r.out).includes("secrets-anywhere"), r.out)
+r = hook("claude", p("Bash", { command: "cat /etc/autodeploy/secret/x.env" }))
+check("claude block secret dir truncated", denyReason(r.out).includes("secrets-anywhere"), r.out)
 r = hook("claude", p("Bash", { command: "git status" }))
 check("claude unrelated path allowed", r.out === "", r.out)
 

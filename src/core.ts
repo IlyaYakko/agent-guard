@@ -90,17 +90,28 @@ function cleanDir(dir: string): string {
   return d
 }
 
-/** Шаблон пути каталога: допускает лишние «/» (и «\\» на Windows) и вставки «./» (cat /etc//app/./secrets). */
+/**
+ * Шаблон пути каталога: допускает лишние «/» (и «\\» на Windows) и вставки «./»
+ * (cat /etc//app/./secrets). Последний сегмент усечён на символ: glob-ссылка
+ * (`secret*`) или сокращённый путь (`.../secret`) на каталог секретов тоже BLOCK.
+ */
 function secretDirPattern(dir: string): string {
   const norm = cleanDir(dir)
   const sep = "[/\\\\]+"
+  const segsOf = (raw: string[]): string[] => {
+    if (!raw.length) return []
+    const out = raw.slice()
+    const last = out[out.length - 1]
+    if (last.length > 1) out[out.length - 1] = last.slice(0, -1)
+    return out.map(escapeRegExp)
+  }
   if (/^[A-Za-z]:\//.test(norm)) {
     const drive = norm.slice(0, 1)
-    const segs = norm.slice(3).split("/").filter(Boolean).map(escapeRegExp)
+    const segs = segsOf(norm.slice(3).split("/").filter(Boolean))
     if (!segs.length) throw new Error(`пустой каталог секретов: ${dir}`)
     return escapeRegExp(drive) + ":" + sep + segs.join(sep + "(?:\\.+" + sep + ")*")
   }
-  const segs = norm.split("/").filter(Boolean).map(escapeRegExp)
+  const segs = segsOf(norm.split("/").filter(Boolean))
   if (!segs.length) throw new Error(`пустой каталог секретов: ${dir}`)
   return sep + segs.join(sep + "(?:\\.+" + sep + ")*")
 }
