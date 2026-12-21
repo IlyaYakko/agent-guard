@@ -84,8 +84,8 @@ jobs:
           }
           if (Test-Path "$t\etc\dsh-hooks.json") { throw "legacy dsh-hooks.json must not be created" }
           $dshPatch = Get-Content -Raw -Encoding UTF8 "$t\opt\adapters\dsh\cordis.patch.yml"
-          if ($dshPatch -notmatch "agent-guard-dsh" -or $dshPatch -notmatch "agent-guard\.cmd") {
-            throw "dsh plugin patch not rendered: $dshPatch"
+          if ($dshPatch -notmatch "agent-guard-dsh" -or $dshPatch -notmatch "binPath: '.*agent-guard-core\.exe'") {
+            throw "dsh plugin patch not rendered (expected direct core exe binPath): $dshPatch"
           }
           $pj = Get-Content -Raw -Encoding UTF8 "$t\home\.dsh\profiles\web\package.json" | ConvertFrom-Json
           if ($pj.dependencies.'agent-guard-dsh' -ne ("link:" + "$t\opt\adapters\dsh")) { throw "dsh dependency missing" }

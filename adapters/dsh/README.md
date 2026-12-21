@@ -40,8 +40,9 @@ sudo ./install.sh --harness dsh --dsh-profile desktop
 .\install.ps1 -Harness dsh -DshProfile desktop
 ```
 
-Установщик кладёт плагин в `<prefix>/adapters/dsh`, подставляет путь к
-обёртке `agent-guard` в `cordis.patch.yml` и ставит bundle в профиль DSH
+Установщик кладёт плагин в `<prefix>/adapters/dsh`, подставляет путь к ядру
+(`agent-guard` на Linux/macOS; на Windows в binary-режиме — `agent-guard-core.exe`
+напрямую, без `.cmd`/`cmd.exe`) в `cordis.patch.yml` и ставит bundle в профиль DSH
 (`dsh plugin --profile <profile> add link:<prefix>/adapters/dsh`, либо
 безопасный fallback в `package.json` + `node_modules`). После установки
 перезапусти DSH. Откат: `sudo ./uninstall.sh --dry-run` → `sudo ./uninstall.sh`

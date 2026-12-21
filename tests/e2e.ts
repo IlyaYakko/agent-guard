@@ -255,6 +255,16 @@ writeManifest()
 r = hook("claude", p("Bash", { command: "git status" }))
 check("integrity restored", r.out === "", r.out)
 
+// Собственный исполняемый файл: полный verify его проверяет, а per-call hook — нет
+// (SHA-256 ~100–120 МБ на каждый вызов ~100 мс; подменённый процесс себя не проверяет).
+const savedManifestWithExe = readFileSync(MANIFEST, "utf-8")
+writeFileSync(MANIFEST, `${savedManifestWithExe}${"0".repeat(64)}  ${process.execPath}\n`)
+check("verify fails on modified executable hash", run(["verify"]).code === 1)
+r = hook("claude", p("Bash", { command: "git status" }))
+check("per-call hook skips own executable hash", r.code === 0 && r.out === "", r.out)
+writeFileSync(MANIFEST, savedManifestWithExe)
+check("manifest restored after exe skip test", run(["verify"]).code === 0)
+
 // Манифест отсутствует → fail closed (нет «режима без проверки»)
 const savedManifest = readFileSync(MANIFEST, "utf-8")
 rmSync(MANIFEST)

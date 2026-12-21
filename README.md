@@ -1,6 +1,14 @@
 # agent-guard — детерминированный контроль действий LLM-агента
 
 > **Версии:** `v0.1.0` (тег `v0.1.0-linux-only`) — **Linux only (WSL)**, исходная проверенная версия.
+> `v0.2.3-rc.3` (тег `v0.2.3-rc.3`) — оптимизация задержки по итогам замера rc.2: на каждом
+> вызове integrity проверяет политику/адаптеры/обёртку, но не хэширует собственный
+> self-contained exe (~100–120 МБ; его проверяют `verify`/`status`), а DSH-плагину в Windows
+> пишется `binPath` прямо на `agent-guard-core.exe` (без `.cmd`/`cmd.exe`). Замер p50/p95
+> (`hook dsh`, 30 вызовов): Windows B-ZONE `198.0/217.2 → 69.8/75.7 мс`, Linux
+> `139.7/157.7 → 46.1/60.2 мс`; полный `verify` остаётся ~184 мс Windows / ~151 мс Linux.
+> Добавлен `scripts/bench-hook.mjs` и тесты skip-executable; функциональность и политики
+> rc.2 не менялись.
 > `v0.2.3-rc.2` (тег `v0.2.3-rc.2`) — кандидат после первого живого прогона Windows/DSH Desktop:
 > любой вызов, включая неизвестные инструменты, проходит проверку целостности/политики
 > (fail-closed); для DSH неизвестные инструменты по умолчанию получают `BLOCK [unknown-tool]`
@@ -20,7 +28,7 @@
 > `policy.windows.example.json`), адаптеры для Claude Code, Codex, GitHub Copilot CLI, Cursor,
 > Gemini CLI, OpenCode и **DeepSeek Harness (нативный Cordis-плагин `tools/pre-execute`)**. К релизу
 > приложены self-contained бинарники и `SHA256SUMS`; Linux/macOS-тесты и Windows CI smoke зелёные;
-> живой прогон на Windows/DSH Desktop ожидается.
+> на момент v0.2.2 живой прогон на Windows/DSH Desktop ожидался; выполнен в rc.1/rc.2.
 > `v0.2.1` (тег `v0.2.1`) — первая попытка DSH через экспериментальный Claude-hooks bridge; заменена
 > нативным плагином в `v0.2.2`.
 
@@ -119,7 +127,7 @@
 Для установки бери **закреплённый тег**, а не плавающий `main`:
 
 ```bash
-git clone --branch v0.2.3-rc.2 --depth 1 https://github.com/IlyaYakko/agent-guard.git
+git clone --branch v0.2.3-rc.3 --depth 1 https://github.com/IlyaYakko/agent-guard.git
 cd agent-guard
 
 # 1) план без изменений (показать человеку):
@@ -132,7 +140,7 @@ sudo ./install.sh --harness codex --policy policy.example.json
 ### Windows (нативно, без WSL)
 
 ```powershell
-git clone --branch v0.2.3-rc.2 --depth 1 https://github.com/IlyaYakko/agent-guard.git
+git clone --branch v0.2.3-rc.3 --depth 1 https://github.com/IlyaYakko/agent-guard.git
 cd agent-guard
 
 # план (ничего не меняет):
@@ -151,7 +159,7 @@ cd agent-guard
 - `install.ps1` берёт `dist\agent-guard-windows-x64.exe`, иначе скачивает бинарник из
   GitHub Releases (`releases/download/<ReleaseTag>/agent-guard-windows-x64.exe`) и **сверяет его
   SHA256 с `SHA256SUMS` того же тега** (для локального exe можно передать `-Sha256 <hex>`; без него —
-  предупреждение), иначе `bun` + `src`. По умолчанию `ReleaseTag = v0.2.3-rc.2` (переопределить:
+  предупреждение), иначе `bun` + `src`. По умолчанию `ReleaseTag = v0.2.3-rc.3` (переопределить:
   `-ReleaseTag` или env `AGENT_GUARD_RELEASE_TAG`); политика и DSH-плагин при скачивании тоже
   берутся из этого тега, не из `main`;
 - хуки пишутся в `%USERPROFILE%\.codex\hooks.json`, `%USERPROFILE%\.claude\settings.json` и т.д.;
@@ -188,7 +196,9 @@ Cordis с `cordis.patch.yml`) — без экспериментального `@
 `run_code`). Разрешить конкретные — `allowTools` в политике; `denyTools` запрещает инструмент
 по имени до разбора аргументов. `cua_run_code`/`run_code` — произвольный код: если явно
 разрешить их через `allowTools`, файловые/shell-правила regex не станут границей для кода
-внутри; держи их запрещёнными, если это не осознанное решение.
+внутри; держи их запрещёнными, если это не осознанное решение. На Windows в binary-режиме
+установщик пишет в `cordis.patch.yml` `binPath` прямо на `agent-guard-core.exe` (без `.cmd`-
+обёртки и лишнего `cmd.exe` на каждый вызов); обёртка `agent-guard.cmd` остаётся для CLI/PATH.
 Вердикт `hook dsh` — `{agentGuard: {schema, decision, level, rule, message}}`; `SOFT` остаётся
 `deny` с `level: "soft"` (пауза и ack агента, **не** человеческий approval; нативный `ask` в rc
 не включается). При `exec.signal` (отмена) плагин возвращает `deny` и завершает дерево процессов;
@@ -480,9 +490,15 @@ Guard — сетка на уровне вызовов инструментов. 
 ## Самозащита
 
 - ядро и политика — root-owned вне каталога агента; агент может только читать;
-- манифест `sha256` проверяется **перед каждым решением**; отсутствие/пустота манифеста,
-  расхождение хэшей, отсутствие или некорректность политики → **fail closed** deny
-  (`[integrity]` / `[policy]`) и запись в `<state>/audit.log`;
+- манифест `sha256` проверяется **перед каждым решением** для политики, адаптеров, обёртки
+  и установленных исходников; отсутствие/пустота манифеста, расхождение хэшей, отсутствие или
+  некорректность политики → **fail closed** deny (`[integrity]` / `[policy]`) и запись в
+  `<state>/audit.log`;
+- хэш **собственного исполняемого файла** (`process.execPath`, ~100–120 МБ) на каждом вызове
+  не пересчитывается: это ~100 мс, а подменённый процесс всё равно не станет проверять себя.
+  Его проверяют `agent-guard verify`/`status` (полный манифест); поэтому целостность exe —
+  установочная/периодическая проверка, а граница против подмены бинаря — права ОС
+  (root-owned на Linux/macOS, Scope System на Windows);
 - исключение только явным `AGENT_GUARD_MANIFEST=none` при запуске из исходников
   (установленная обёртка всегда фиксирует путь к `/etc/agent-guard/manifest.sha256`);
 - изменения политики — только через `sudo agent-guard policy-set` + код в независимом
@@ -505,7 +521,7 @@ Guard — сетка на уровне вызовов инструментов. 
 | `agent-guard remove-hooks <harness> <file> [--dry-run]` | убрать только хуки agent-guard из JSON-конфига (uninstall) |
 | `agent-guard dsh-profile-remove <profileDir> [--name agent-guard-dsh] [--dry-run]` | убрать bundle agent-guard-dsh из профиля DSH (uninstall) |
 | `agent-guard ack [--session ID] <token> "<why>"` | записать одноразовое подтверждение |
-| `agent-guard verify` | проверить манифест целостности |
+| `agent-guard verify` | проверить манифест целостности (полный, включая exe) |
 | `agent-guard status` | пути, режим, счётчики правил, состояние ack |
 | `agent-guard validate [file]` | проверить синтаксис политики |
 | `agent-guard selftest` | встроенные тесты ядра (Linux + Windows-правила) + ack + integrity/policy |
@@ -528,6 +544,7 @@ bun src/cli.ts validate policy.windows.example.json
 bun tests/e2e.ts                    # hook/ack/integrity/secretDirs + copilot/cursor/gemini + hook dsh + unknownTools
 AGENT_GUARD_TEST_TMP="$PWD/../scratch" bun tests/dsh-plugin.ts  # DSH tools/pre-execute, exec.signal, timeout/дерево, fail-closed
 AGENT_GUARD_TEST_TMP="$PWD/../scratch" python3 tests/install-scenarios.py  # install+uninstall: harness, DSH, dry-run, битый JSON, symlink
+bun scripts/bench-hook.mjs --bin dist/agent-guard-linux-x64 --runs 30   # p50/p95 hook dsh: полный манифест / без exe / none / verify
 ```
 
 Структура: `src/core.ts` — разбор shell/PowerShell/cmd-команд и путей, компиляция политики;
@@ -535,13 +552,41 @@ AGENT_GUARD_TEST_TMP="$PWD/../scratch" python3 tests/install-scenarios.py  # ins
 целостность; `src/cli.ts` — CLI, хук-режим и структурированный транспорт `hook dsh`;
 `src/merge.ts` — безопасное слияние/удаление JSON-конфигов harness и DSH-профиля;
 `adapters/` — шаблон OpenCode-адаптера и нативный DSH-плагин; `scripts/` — пример канала
-подтверждения; `install.sh`/`install.ps1` (Linux/macOS/Windows) — установка и манифест;
+подтверждения и `bench-hook.mjs` (замер задержки); `install.sh`/`install.ps1`
+(Linux/macOS/Windows) — установка и манифест;
 `uninstall.sh`/`uninstall.ps1` — откат адаптеров/ядра, `--purge` для политики и журналов;
 `policy.example.json` (Linux/Unix) и `policy.windows.example.json` (PowerShell/cmd);
 `rules/recommended.md` — рекомендуемые правила поведения; `tests/` — проверки.
 
 Release-сборка бинарников (`agent-guard-linux-x64`, `linux-arm64`, `darwin-x64`,
 `darwin-arm64`, `windows-x64.exe`) — `.github/workflows/release.yml` (по тегу `v*`).
+
+## Статус v0.2.3-rc.3 (21.12.2026)
+
+- **v0.2.3-rc.3 — оптимизация задержки (без изменения решений/политик):**
+  - `integrityOutcome` на каждом вызове проверяет политику/адаптеры/обёртку/исходники, но
+    пропускает хэш собственного исполняемого файла (`process.execPath`); полный манифест
+    с exe по-прежнему проверяют `verify`/`status` (см. «Самозащита»). Причина: SHA-256
+    118-МБ exe занимал ~100 мс из каждого вызова `hook`.
+  - `install.ps1` пишет в DSH `cordis.patch.yml` `binPath` прямо на `agent-guard-core.exe`
+    (binary-режим), без `.cmd`-обёртки и лишнего `cmd.exe` (~15 мс на Windows). Обёртка
+    `agent-guard.cmd` остаётся для CLI/PATH; плагин по-прежнему поддерживает `.cmd`.
+  - Замер `hook dsh` (p50/p95, n=30, temp state, политика-копия; `scripts/bench-hook.mjs`):
+
+    | Стенд | rc.2 | rc.3 |
+    |---|---|---|
+    | Windows B-ZONE, DSH Desktop 0.3.0-rc.4 | 198.0 / 217.2 мс (через `.cmd`) | **69.8 / 75.7 мс** (core exe напрямую) |
+    | Linux homeserver (release asset) | 139.7 / 157.7 мс | **46.1 / 60.2 мс** |
+    | startup `version` p50 (Win / Linux) | 71.8 / 33.3 мс | 64.7 / 41.2 мс |
+    | `verify` полный манифест p50 (Win / Linux) | 185.9 / 147.9 мс | 183.6 / 151.0 мс |
+
+    На Linux `hook full` (46.1) ≈ `hook no-exe` (44.8) — хэш exe больше не влияет на вызов;
+    различие startup — шум/нагрузка. `verify` сохраняет полную проверку exe.
+  - Тесты: `e2e` проверяет, что `verify` ловит подменённый хэш exe, а per-call `hook` —
+    пропускает; CI (Windows) проверяет `binPath` на `agent-guard-core.exe`; остальные
+    наборы (`selftest`, `validate`, `dsh-plugin`, `install-scenarios`) зелёные.
+  - `policy.example.json` (23 block / 38 soft / 10 allowCommands) и
+    `policy.windows.example.json` (12/10/3) не менялись.
 
 ## Статус v0.2.3-rc.2 (21.12.2026)
 
@@ -587,8 +632,9 @@ Release-сборка бинарников (`agent-guard-linux-x64`, `linux-arm64
   первая попытка записи ack упёрлась в песочницу DSH `workspace-write` (`EPERM`), после
   одобрения доступа та же штатная команда сработала; отдельный packet capture для
   `web_fetch` не снимался (вывод об отсутствии запуска — по `PreToolUse`-отказу и
-  отсутствию результата); ограничения regex и задержка ~241 мс остаются в силе — для
-  произвольного кода нужны sandbox и запрет обходящих инструментов.
+  отсутствию результата); ограничения regex остаются в силе (задержка ~241 мс
+  оптимизирована в rc.3 — см. выше) — для произвольного кода нужны sandbox и запрет
+  обходящих инструментов.
 - **v0.2.3-rc.1:** установка закреплена на теге/релизе (`git clone --branch v0.2.3-rc.1`,
   `install.ps1 -ReleaseTag v0.2.3-rc.1`; не `main`); release-workflow проверяет совпадение
   тега с версией в `package.json`, `src/cli.ts` и `adapters/dsh/package.json`.

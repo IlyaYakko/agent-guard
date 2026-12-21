@@ -4,7 +4,7 @@
  * используется адаптерами OpenCode / Claude Code / Codex и CLI.
  */
 import { createHash } from "crypto"
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "fs"
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "fs"
 import os from "os"
 import path from "path"
 import {
@@ -59,12 +59,32 @@ export function sha256File(file: string): string {
   return createHash("sha256").update(readFileSync(file)).digest("hex")
 }
 
+export type VerifyOptions = {
+  /**
+   * Пропустить строку манифеста с собственным исполняемым файлом (process.execPath).
+   * Используется на каждом hook: SHA-256 self-contained бинаря (~100–120 МБ) стоит
+   * ~100 мс на вызов, а подменённый процесс всё равно не станет проверять себя.
+   * Полную проверку (включая exe) делают `verify`/`status`.
+   */
+  skipExecutable?: boolean
+}
+
+function sameFsPath(a: string, b: string): boolean {
+  const norm = (p: string) => {
+    let s = p
+    try { s = realpathSync(s) } catch { /* путь может ещё не существовать */ }
+    s = path.resolve(s)
+    return process.platform === "win32" ? s.toLowerCase() : s
+  }
+  return norm(a) === norm(b)
+}
+
 /**
- * Проверка целостности по root-манифесту: строки "<sha256>  <путь>".
+ * Проверка целостности по манифесту: строки "<sha256>  <путь>".
  * Fail-closed: отсутствие или пустой манифест — ошибка. Отключение только явным
  * `AGENT_GUARD_MANIFEST=none` (режим разработки/запуск из исходников).
  */
-export function verifyIntegrity(p: GuardPaths): { ok: boolean; errors: string[] } {
+export function verifyIntegrity(p: GuardPaths, opts: VerifyOptions = {}): { ok: boolean; errors: string[] } {
   if (!p.manifest || p.manifest === "none") return { ok: true, errors: [] }
   if (!existsSync(p.manifest)) return { ok: false, errors: [`manifest not found: ${p.manifest}`] }
   const errors: string[] = []
@@ -75,8 +95,9 @@ export function verifyIntegrity(p: GuardPaths): { ok: boolean; errors: string[] 
     if (!line || line.startsWith("#")) continue
     const m = line.match(/^([a-f0-9]{64})\s+\*?(.+)$/i)
     if (!m) { errors.push(`bad manifest line: ${line.slice(0, 120)}`); continue }
-    records++
     const [, want, file] = m
+    if (opts.skipExecutable && process.execPath && sameFsPath(file, process.execPath)) continue
+    records++
     if (!existsSync(file)) { errors.push(`missing ${file}`); continue }
     let got = ""
     try { got = sha256File(file) } catch (e: any) { errors.push(`unreadable ${file}: ${e?.message ?? e}`); continue }
@@ -229,9 +250,13 @@ function recordDeny(p: GuardPaths, rec: Record<string, unknown>) {
   appendJson(path.join(p.logs, "guard.log"), { ts: nowIso(), ...rec })
 }
 
-/** Проверка целостности перед любым решением: при расхождении — fail closed. */
+/**
+ * Проверка целостности перед любым решением: политика/адаптеры/обёртка — fail closed
+ * при расхождении. Собственный exe не хэшируется (см. verifyIntegrity.skipExecutable),
+ * его проверяют `verify`/`status`.
+ */
 export function integrityOutcome(p: GuardPaths, harness: string, tool: string, session: string): Outcome | null {
-  const v = verifyIntegrity(p)
+  const v = verifyIntegrity(p, { skipExecutable: true })
   if (v.ok) return null
   appendJson(p.audit, { ts: nowIso(), level: "error", what: "integrity", harness, tool, session: safeSession(session), errors: v.errors })
   recordDeny(p, { tool, level: "block", rule: "integrity", applied: true, harness, reason: v.errors.join("; ").slice(0, 500) })

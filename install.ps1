@@ -12,7 +12,7 @@
 #   -BinaryPath — локальный agent-guard.exe; иначе берётся dist\agent-guard-windows-x64.exe,
 #                 релиз GitHub (releases/download/<ReleaseTag>/agent-guard-windows-x64.exe,
 #                 SHA256 сверяется с SHA256SUMS того же тега) или bun + src.
-#   -ReleaseTag — закреплённый тег релиза/исходников (по умолчанию v0.2.3-rc.2;
+#   -ReleaseTag — закреплённый тег релиза/исходников (по умолчанию v0.2.3-rc.3;
 #                 можно переопределить env AGENT_GUARD_RELEASE_TAG). Все сетевые файлы
 #                 (exe, SHA256SUMS, политика, плагин) берутся из одного тега, не из main.
 #   -Sha256 — ожидаемый SHA256 локального exe (для скачанного проверяется автоматически).
@@ -130,10 +130,10 @@ function Remove-DshReparsePoint([string]$p, $item) {
 
 if (-not $ReleaseTag) {
   if ($env:AGENT_GUARD_RELEASE_TAG) { $ReleaseTag = $env:AGENT_GUARD_RELEASE_TAG }
-  else { $ReleaseTag = "v0.2.3-rc.2" }
+  else { $ReleaseTag = "v0.2.3-rc.3" }
 }
 if ($ReleaseTag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$') {
-  Fail "некорректный -ReleaseTag '$ReleaseTag' (ожидается тег вида v0.2.3-rc.1)"
+  Fail "некорректный -ReleaseTag '$ReleaseTag' (ожидается тег вида v0.2.3-rc.3)"
 }
 $RawBase = "https://raw.githubusercontent.com/IlyaYakko/agent-guard/$ReleaseTag"
 $ReleaseBase = "https://github.com/IlyaYakko/agent-guard/releases/download/$ReleaseTag"
@@ -241,6 +241,10 @@ if ($BinaryPath) {
   }
 }
 
+# DSH-плагину в binary-режиме передаём ядро напрямую (без .cmd-обёртки):
+# исключает лишний cmd.exe на каждый вызов (~15 мс на Windows).
+$DshBinPath = if ($CliKind -eq "binary") { $ExeDest } else { $BinLink }
+
 # Проверка SHA256 exe: скачанный из релиза — обязательно по SHA256SUMS; локальный — по -Sha256 или WARN.
 if ($ExeSource) {
   $ExpectedHash = ""
@@ -343,7 +347,7 @@ function Install-DshPlugin([bool]$dry) {
     Fail "dsh: $linkParent существует и не является каталогом — не трогаю"
   }
   if ($dry) {
-    Write-Host "   dsh: нативный плагин $DshPluginDir (bin $BinLink) → профиль $ResolvedDshProfile ($DshProfileDir)"
+    Write-Host "   dsh: нативный плагин $DshPluginDir (bin $DshBinPath) → профиль $ResolvedDshProfile ($DshProfileDir)"
     if ($linkState.Kind -eq "link") {
       if (Test-SameTargetPath $linkState.Target $DshPluginDir) {
         Write-Host "   dsh: ссылка $link уже указывает на $DshPluginDir"
@@ -413,7 +417,7 @@ if ($DryRun) {
     Write-Host "   политика: $PolicyFile -> $PolicyDest"
   }
   if ($ConfirmCmd) { Write-Host "   confirm_cmd: $ConfirmCmd" }
-  if ($Targets -contains "dsh") { Write-Host "   dsh: файлы нативного плагина → $DshPluginDir (binPath: $BinLink)" }
+  if ($Targets -contains "dsh") { Write-Host "   dsh: файлы нативного плагина → $DshPluginDir (binPath: $DshBinPath)" }
   foreach ($name in $Targets) {
     if ($name -eq "dsh") {
       Install-DshPlugin $true
@@ -499,7 +503,7 @@ if (-not (Test-Path $tplDest)) {
 }
 if (Test-Path $tplDest) { [void]$installedFiles.Add($tplDest) }
 
-# Нативный DSH-плагин (bundle): package.json + lib/index.js + cordis.patch.yml с путём к обёртке
+# Нативный DSH-плагин (bundle): package.json + lib/index.js + cordis.patch.yml с путём к ядру (binary) или обёртке (bun+src)
 $DshPluginLib = Join-Path $DshPluginDir "lib"
 New-Item -ItemType Directory -Force -Path $DshPluginLib | Out-Null
 $dshPluginFiles = @(
@@ -518,7 +522,7 @@ foreach ($pair in $dshPluginFiles) {
   if (Test-Path $srcFile) { Copy-Item -Force $srcFile $dstFile }
   if (Test-Path $dstFile) { [void]$installedFiles.Add($dstFile) }
 }
-$dshBinYaml = $BinLink.Replace("'", "''")
+$dshBinYaml = $DshBinPath.Replace("'", "''")
 $dshPatchText = @(
   "- insert:",
   "    - id: agent-guard",
