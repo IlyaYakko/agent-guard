@@ -24,7 +24,7 @@ import {
 import { compilePolicy, inspectCmd, inspectFile, inspectRead, isSafeSecretInstall, pickFilePath, asString } from "./core"
 import { mergeHooksCli, mergeDshPatchCli, removeDshPatchCli, addDshBundleCli, removeHooksCli, removeDshBundleCli } from "./merge"
 
-const VERSION = "0.2.3-rc.3"
+const VERSION = "0.2.3-rc.4"
 
 function out(s: string) { process.stdout.write(s.endsWith("\n") ? s : s + "\n") }
 function err(s: string) { process.stderr.write(s.endsWith("\n") ? s : s + "\n") }

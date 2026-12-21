@@ -1,6 +1,6 @@
 {
   "name": "agent-guard",
-  "version": "0.2.3-rc.3",
+  "version": "0.2.3-rc.4",
   "description": "Детерминированный слой контроля действий LLM-агента: Linux, macOS и Windows; Claude Code, Codex, GitHub Copilot CLI, Cursor, Gemini CLI, OpenCode; BLOCK/SOFT/ALLOW, одноразовые ack, целостность ядра",
   "type": "module",
   "bin": {

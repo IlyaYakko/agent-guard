@@ -1,6 +1,12 @@
 # agent-guard — детерминированный контроль действий LLM-агента
 
 > **Версии:** `v0.1.0` (тег `v0.1.0-linux-only`) — **Linux only (WSL)**, исходная проверенная версия.
+> `v0.2.3-rc.4` (тег `v0.2.3-rc.4`) — исправление защиты секретов: `secretDirs` теперь
+> блокирует glob/усечённые ссылки на каталог секретов (`.../secret*`, `.../secret`,
+> `BLOCK [secrets-anywhere]`), которые ловил прототип, но пропускало ядро rc.3.
+> Политики (23/38/10 и 12/10/3) и остальные решения не менялись; 219 кейсов прототипа
+> против ядра — 0 провалов. Живой OpenCode на homeserver переключён на `agent-guard`
+> (горячий reload, BLOCK/SOFT-ack/allow и integrity проверены).
 > `v0.2.3-rc.3` (тег `v0.2.3-rc.3`) — оптимизация задержки по итогам замера rc.2: на каждом
 > вызове integrity проверяет политику/адаптеры/обёртку, но не хэширует собственный
 > self-contained exe (~100–120 МБ; его проверяют `verify`/`status`), а DSH-плагину в Windows
@@ -127,7 +133,7 @@
 Для установки бери **закреплённый тег**, а не плавающий `main`:
 
 ```bash
-git clone --branch v0.2.3-rc.3 --depth 1 https://github.com/IlyaYakko/agent-guard.git
+git clone --branch v0.2.3-rc.4 --depth 1 https://github.com/IlyaYakko/agent-guard.git
 cd agent-guard
 
 # 1) план без изменений (показать человеку):
@@ -140,7 +146,7 @@ sudo ./install.sh --harness codex --policy policy.example.json
 ### Windows (нативно, без WSL)
 
 ```powershell
-git clone --branch v0.2.3-rc.3 --depth 1 https://github.com/IlyaYakko/agent-guard.git
+git clone --branch v0.2.3-rc.4 --depth 1 https://github.com/IlyaYakko/agent-guard.git
 cd agent-guard
 
 # план (ничего не меняет):
@@ -159,7 +165,7 @@ cd agent-guard
 - `install.ps1` берёт `dist\agent-guard-windows-x64.exe`, иначе скачивает бинарник из
   GitHub Releases (`releases/download/<ReleaseTag>/agent-guard-windows-x64.exe`) и **сверяет его
   SHA256 с `SHA256SUMS` того же тега** (для локального exe можно передать `-Sha256 <hex>`; без него —
-  предупреждение), иначе `bun` + `src`. По умолчанию `ReleaseTag = v0.2.3-rc.3` (переопределить:
+  предупреждение), иначе `bun` + `src`. По умолчанию `ReleaseTag = v0.2.3-rc.4` (переопределить:
   `-ReleaseTag` или env `AGENT_GUARD_RELEASE_TAG`); политика и DSH-плагин при скачивании тоже
   берутся из этого тега, не из `main`;
 - хуки пишутся в `%USERPROFILE%\.codex\hooks.json`, `%USERPROFILE%\.claude\settings.json` и т.д.;
@@ -561,6 +567,21 @@ bun scripts/bench-hook.mjs --bin dist/agent-guard-linux-x64 --runs 30   # p50/p9
 
 Release-сборка бинарников (`agent-guard-linux-x64`, `linux-arm64`, `darwin-x64`,
 `darwin-arm64`, `windows-x64.exe`) — `.github/workflows/release.yml` (по тегу `v*`).
+
+## Статус v0.2.3-rc.4 (21.12.2026)
+
+- **v0.2.3-rc.4 — фикс glob/усечённых ссылок на каталоги секретов (`src/core.ts`):**
+  последний сегмент `secretDirs` в шаблоне допускает усечение на символ: `cat .../secret*`
+  и `.../secret` снова получают `BLOCK [secrets-anywhere]` (прототип это ловил, ядро
+  rc.3 — нет). Закрыт обход через glob/сокращение имени каталога; кейсы добавлены в
+  `selftest` и `e2e`; 219 кейсов прототипа против ядра — 0 провалов.
+- **Живой OpenCode на homeserver переключён** с прототипа `guard.ts` на адаптер
+  `agent-guard.ts` (root-owned ядро `/opt/agent-guard`, политика `/etc/agent-guard/policy.json`,
+  state `~/.local/state/agent-guard`). OpenCode 2.5.0 подхватил плагин горячим reload без
+  рестарта: BLOCK `rm-top` и `secrets-anywhere` (glob), SOFT `kill-hard` →
+  `agent-guard ack` → выполнение ровно один раз, allow проходит; `verify`/`status`/`selftest`/
+  `validate` OK. `policy.example.json` (23/38/10) и `policy.windows.example.json` (12/10/3)
+  не менялись.
 
 ## Статус v0.2.3-rc.3 (21.12.2026)
 

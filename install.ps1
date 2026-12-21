@@ -12,7 +12,7 @@
 #   -BinaryPath — локальный agent-guard.exe; иначе берётся dist\agent-guard-windows-x64.exe,
 #                 релиз GitHub (releases/download/<ReleaseTag>/agent-guard-windows-x64.exe,
 #                 SHA256 сверяется с SHA256SUMS того же тега) или bun + src.
-#   -ReleaseTag — закреплённый тег релиза/исходников (по умолчанию v0.2.3-rc.3;
+#   -ReleaseTag — закреплённый тег релиза/исходников (по умолчанию v0.2.3-rc.4;
 #                 можно переопределить env AGENT_GUARD_RELEASE_TAG). Все сетевые файлы
 #                 (exe, SHA256SUMS, политика, плагин) берутся из одного тега, не из main.
 #   -Sha256 — ожидаемый SHA256 локального exe (для скачанного проверяется автоматически).
@@ -130,10 +130,10 @@ function Remove-DshReparsePoint([string]$p, $item) {
 
 if (-not $ReleaseTag) {
   if ($env:AGENT_GUARD_RELEASE_TAG) { $ReleaseTag = $env:AGENT_GUARD_RELEASE_TAG }
-  else { $ReleaseTag = "v0.2.3-rc.3" }
+  else { $ReleaseTag = "v0.2.3-rc.4" }
 }
 if ($ReleaseTag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$') {
-  Fail "некорректный -ReleaseTag '$ReleaseTag' (ожидается тег вида v0.2.3-rc.3)"
+  Fail "некорректный -ReleaseTag '$ReleaseTag' (ожидается тег вида v0.2.3-rc.4)"
 }
 $RawBase = "https://raw.githubusercontent.com/IlyaYakko/agent-guard/$ReleaseTag"
 $ReleaseBase = "https://github.com/IlyaYakko/agent-guard/releases/download/$ReleaseTag"
